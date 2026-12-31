@@ -134,8 +134,11 @@ export function createBullMqRedisConnection(
       : {}),
   });
 
-  client.on('error', () => {
-    // Handled gracefully by callers / telemetry without leaking REDIS_URL credentials
+  client.on('error', (err) => {
+    const safeMsg = sanitizeRedisErrorMessage(err, cfg);
+    defaultRedisTelemetry.recordError('aiQueue', safeMsg, {
+      logPrefix: '[Veylo AI Queue] Redis error',
+    });
   });
 
   return client;

@@ -45,6 +45,19 @@ export interface SyncStatusApiResponse {
   msUntilArchival: number | null;
   drivePersistenceIdleMinutes?: number;
   openConflicts: SyncConflictUiRecord[];
+  driveSync?: {
+    driveConnectionStatus: string;
+    driveSyncStatus: 'idle' | 'pending' | 'syncing' | 'synced' | 'failed' | 'needs_reconnect';
+    driveReconnectRequired: boolean;
+    pendingOpsCount: number;
+    failedOpsCount: number;
+    syncedOpsCount: number;
+    lastSyncedSeqNo: number;
+    lastVerifiedDriveSaveAt: string | null;
+    nextRetryAt: string | null;
+    lastError: string | null;
+    parquetCodec: string;
+  };
 }
 
 export interface RestoreApiResponse {
@@ -219,16 +232,43 @@ export function deriveDetailedSyncState(params: {
   pendingTemporaryOpsCount: number;
   sseConnected: boolean;
   storageProvider: string;
+  driveReconnectRequired?: boolean;
+  driveSyncStatus?: 'idle' | 'pending' | 'syncing' | 'synced' | 'failed' | 'needs_reconnect' | null;
+  pendingDriveOpsCount?: number;
+  failedDriveOpsCount?: number;
 }): DetailedSyncState {
   if (params.restoring) return 'restoring';
   if (params.openConflictsCount > 0) return 'conflict';
-  if (params.archivalStatus === 'auth_expired') return 'drive-needs-reconnect';
-  if (params.archivalStatus === 'archiving') return 'archiving';
+  if (
+    params.archivalStatus === 'auth_expired' ||
+    params.driveReconnectRequired ||
+    params.driveSyncStatus === 'needs_reconnect'
+  ) {
+    return 'drive-needs-reconnect';
+  }
+  if (params.archivalStatus === 'archiving' || params.driveSyncStatus === 'syncing') {
+    return 'archiving';
+  }
   if (params.archivalStatus === 'verifying') return 'verifying-backup';
   if (!params.isOnline || params.pendingOutboxCount > 0) {
     return params.postgresAvailable ? 'saved-device' : 'pg-unavailable';
   }
   if (!params.postgresAvailable) return 'pg-unavailable';
+  if ((params.failedDriveOpsCount ?? 0) > 0 || params.driveSyncStatus === 'failed') {
+    return 'drive-sync-failed';
+  }
+  if ((params.pendingDriveOpsCount ?? 0) > 0 || params.driveSyncStatus === 'pending') {
+    return 'waiting-archive';
+  }
+  if (params.driveSyncStatus !== null && params.driveSyncStatus !== undefined) {
+    if (
+      params.driveSyncStatus === 'synced' &&
+      (params.pendingDriveOpsCount ?? 0) === 0 &&
+      (params.failedDriveOpsCount ?? 0) === 0
+    ) {
+      return 'backed-up';
+    }
+  }
   if (
     params.lastVerifiedSeqWatermark > 0 &&
     params.lastAcceptedSeqNo <= params.lastVerifiedSeqWatermark &&
@@ -300,6 +340,15 @@ export class WorkspaceSyncController {
   private archiveDueAt: string | null = null;
   private msUntilArchival: number | null = null;
   private drivePersistenceIdleMinutes: number | undefined = undefined;
+  private driveConnectionStatus: string | null = null;
+  private driveSyncStatus: WorkspaceSyncUiState['driveSyncStatus'] = null;
+  private pendingDriveOpsCount = 0;
+  private failedDriveOpsCount = 0;
+  private lastVerifiedDriveSeq = 0;
+  private driveReconnectRequired = false;
+  private driveNextRetryAt: string | null = null;
+  private driveLastError: string | null = null;
+  private parquetCodec: string | null = null;
   private pendingTemporaryOpsCount = 0;
   private openConflicts: SyncConflictUiRecord[] = [];
   private resolvedConflictIds = new Set<string>();
@@ -371,7 +420,7 @@ export class WorkspaceSyncController {
         ) {
           this.drivePersistenceIdleMinutes = data.drivePersistenceIdleMinutes;
         }
-        this.applyStatusStateFromServer(data.state, data.openConflicts || []);
+        this.applyStatusStateFromServer(data.state, data.openConflicts || [], data.driveSync);
         return true;
       }
       return false;
@@ -582,6 +631,10 @@ export class WorkspaceSyncController {
       pendingTemporaryOpsCount: this.pendingTemporaryOpsCount,
       sseConnected: this.sseConnected,
       storageProvider: this.storageProvider,
+      driveReconnectRequired: this.driveReconnectRequired,
+      driveSyncStatus: this.driveSyncStatus,
+      pendingDriveOpsCount: this.pendingDriveOpsCount,
+      failedDriveOpsCount: this.failedDriveOpsCount,
     });
 
     this.opts.onSyncUiStateChange({
@@ -605,6 +658,15 @@ export class WorkspaceSyncController {
       openConflicts: this.openConflicts,
       restoreError: this.restoreError,
       pendingMemoryDraftsCount: this.getDirectPendingCount(),
+      driveConnectionStatus: this.driveConnectionStatus,
+      driveSyncStatus: this.driveSyncStatus,
+      pendingDriveOpsCount: this.pendingDriveOpsCount,
+      failedDriveOpsCount: this.failedDriveOpsCount,
+      lastVerifiedDriveSeq: this.lastVerifiedDriveSeq,
+      driveReconnectRequired: this.driveReconnectRequired,
+      driveNextRetryAt: this.driveNextRetryAt,
+      driveLastError: this.driveLastError,
+      parquetCodec: this.parquetCodec,
     });
   }
 
@@ -1868,17 +1930,36 @@ export class WorkspaceSyncController {
 
   private applyStatusStateFromServer(
     state: SyncStatusApiResponse['state'],
-    conflicts: SyncConflictUiRecord[]
+    conflicts: SyncConflictUiRecord[],
+    driveSync?: SyncStatusApiResponse['driveSync']
   ): void {
     this.archivalStatus = state.archivalStatus;
     this.archivalError = state.lastError;
     this.lastAcceptedSeqNo = state.lastAcceptedSeqNo;
     this.lastVerifiedSeqWatermark = state.lastVerifiedSeqWatermark;
-    this.lastVerifiedBackupAt = state.lastVerifiedAt;
     this.lastVerifiedProvider = state.lastVerifiedDriveProvider;
     this.archiveDueAt = state.archiveDueAt;
     this.openConflicts = conflicts.filter((c) => !this.resolvedConflictIds.has(c.conflictId));
     this.lastSeenSeqNo = Math.max(this.lastSeenSeqNo, state.lastAcceptedSeqNo);
+
+    if (driveSync) {
+      this.driveConnectionStatus = driveSync.driveConnectionStatus;
+      this.driveSyncStatus = driveSync.driveSyncStatus;
+      this.driveReconnectRequired = Boolean(driveSync.driveReconnectRequired);
+      this.pendingDriveOpsCount = Number(driveSync.pendingOpsCount || 0);
+      this.failedDriveOpsCount = Number(driveSync.failedOpsCount || 0);
+      this.lastVerifiedDriveSeq = Number(driveSync.lastSyncedSeqNo || 0);
+      this.driveNextRetryAt = driveSync.nextRetryAt ?? null;
+      this.driveLastError = driveSync.lastError ?? null;
+      this.parquetCodec = driveSync.parquetCodec ?? null;
+      // Preserve Drive's verified save timestamp rather than overwriting it with stale Stage 1 state.lastVerifiedAt
+      this.lastVerifiedBackupAt = driveSync.lastVerifiedDriveSaveAt ?? state.lastVerifiedAt ?? null;
+      if (driveSync.lastVerifiedDriveSaveAt) {
+        this.lastVerifiedProvider = 'google-drive';
+      }
+    } else {
+      this.lastVerifiedBackupAt = state.lastVerifiedAt;
+    }
   }
 
   async refreshStatus(): Promise<void> {
@@ -1924,7 +2005,7 @@ export class WorkspaceSyncController {
         ) {
           this.drivePersistenceIdleMinutes = data.drivePersistenceIdleMinutes;
         }
-        this.applyStatusStateFromServer(data.state, data.openConflicts || []);
+        this.applyStatusStateFromServer(data.state, data.openConflicts || [], data.driveSync);
         this.emitUiState(pendingCount);
       }
     } catch {
@@ -2219,20 +2300,35 @@ export class WorkspaceSyncController {
         errorMessage?: string;
         error?: string;
         reason?: string;
+        errorCode?: string;
       };
       await this.refreshStatus();
       if (!resp.ok || !data.archived) {
+        if (resp.ok && data.reason === 'nothing_to_archive') {
+          if (
+            this.lastVerifiedSeqWatermark > 0 &&
+            this.lastAcceptedSeqNo <= this.lastVerifiedSeqWatermark
+          ) {
+            return { ok: true, message: 'All workspace data is already backed up to Google Drive.' };
+          }
+          return {
+            ok: false,
+            message: 'No pending changes to archive yet, and no verified Google Drive backup exists.',
+          };
+        }
         return {
           ok: false,
           message:
             data.errorMessage ||
             data.error ||
-            (data.reason === 'nothing_to_archive'
-              ? 'All workspace data is already backed up.'
-              : 'Unable to complete backup archive right now.'),
+            (data.reason === 'archive_lock_busy'
+              ? 'Another Drive archive is already in progress. Please wait a moment.'
+              : data.errorCode === 'cloud_disconnected'
+                ? 'Google Drive folder provisioning is not complete yet. Verify Drive setup in Settings.'
+                : 'Unable to complete backup archive right now.'),
         };
       }
-      return { ok: true };
+      return { ok: true, message: 'Verified backup completed to Google Drive.' };
     } catch {
       await this.refreshStatus();
       return { ok: false, message: 'Network error while requesting cloud archive.' };

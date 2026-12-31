@@ -9,6 +9,7 @@ import {
 } from './customRoleEnforcement.ts';
 import { canReopenDeal, isClosedDealStatus } from './dealLockSecurity.ts';
 import type { CloudArchiveEngine } from './cloudArchiveEngine.ts';
+import type { Stage2DriveSyncEngine } from './stage2DriveSyncEngine.ts';
 import {
   classifyPostgresError,
   PostgresUnavailableError,
@@ -60,6 +61,11 @@ export const ALLOWED_SYNC_MODULES = new Set([
   'teamSettings',
   'teamNotifications',
   'customRoles',
+  'teamShares',
+  'teamAssignments',
+  'teamTransfers',
+  'teamAttestations',
+  'fileLinks',
 ]);
 
 const commitOperationBodySchema = z
@@ -158,6 +164,7 @@ export interface SyncApiRouterDependencies {
   syncHub: PostgresSyncHub | null;
   sseBroker: SyncSseBroker | null;
   archiveEngine: CloudArchiveEngine | null;
+  stage2DriveSyncEngine?: Stage2DriveSyncEngine | null;
   postgresConfigured: boolean;
   postgresConfigError: string | null;
   enforcePaidPass: boolean;
@@ -574,6 +581,32 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
           )
           .filter((c): c is SyncConflictItem => c !== null);
       }
+      let driveSync: Record<string, unknown> | undefined;
+      if (deps.stage2DriveSyncEngine) {
+        try {
+          const s2 = await deps.stage2DriveSyncEngine.getDriveSyncStatus(
+            workspaceId,
+            isAdmin ? undefined : { scopeToOwnerUid: auth.caller.uid }
+          );
+          if (s2.driveConnectionStatus !== 'not_provisioned') {
+            driveSync = {
+              driveConnectionStatus: s2.driveConnectionStatus,
+              driveSyncStatus: s2.driveSyncStatus,
+              driveReconnectRequired: s2.driveReconnectRequired,
+              pendingOpsCount: s2.pendingOpsCount,
+              failedOpsCount: s2.failedOpsCount,
+              syncedOpsCount: s2.syncedOpsCount,
+              lastSyncedSeqNo: s2.lastSyncedSeqNo,
+              lastVerifiedDriveSaveAt: s2.lastVerifiedDriveSaveAt,
+              nextRetryAt: s2.nextRetryAt,
+              lastError: s2.lastError,
+              parquetCodec: s2.parquetCodec,
+            };
+          }
+        } catch {
+          // Non-fatal: keep primary sync status response available
+        }
+      }
       res.json({
         ok: true,
         postgresAvailable: true,
@@ -583,6 +616,7 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
           summary.drivePersistenceIdleMinutes ??
           Math.max(1, Math.round(summary.inactivityThresholdMs / 60_000)),
         openConflicts: visibleConflicts,
+        ...(driveSync ? { driveSync } : {}),
       });
     } catch (err) {
       handleSyncRouteError(res, err, 'Unable to read workspace sync status.');
@@ -683,7 +717,9 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
         ((op.module === 'contacts' || op.module === 'companies' || op.module === 'deals') &&
           (op.opType === 'update' || op.opType === 'restore') &&
           (op.changedFields?.includes('ownerId') || typeof op.payload.ownerId === 'string'));
-      const hasSseListeners = ready.sseBroker.getConnectedCount(workspaceId) > 0;
+      const hasSseListeners =
+        typeof ready.sseBroker?.getConnectedCount === 'function' &&
+        ready.sseBroker.getConnectedCount(workspaceId) > 0;
       const needsVisModeLookup = !isAdmin || hasSseListeners;
 
       let visMode: 'all' | 'assigned' = 'all';
@@ -837,7 +873,11 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
       let sseMs = 0;
       if (result.status === 'accepted') {
         const sseStarted = performance.now();
-        if (op.module === 'workspace' && ready.sseBroker.getConnectedCount(workspaceId) > 0) {
+        if (
+          op.module === 'workspace' &&
+          typeof ready.sseBroker?.getConnectedCount === 'function' &&
+          ready.sseBroker.getConnectedCount(workspaceId) > 0
+        ) {
           const latestRecs = await ready.syncHub.listRecordsSince(workspaceId, 0);
           const nextVisMode = await resolveStaffVisibilityMode(workspaceId, latestRecs);
           ready.sseBroker.refreshWorkspaceClientVisibility(workspaceId, nextVisMode, (caller) =>
@@ -922,6 +962,7 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
         !isAdmin && parsed.data.operations.some((op) => op.module === 'crmHistory');
       const batchUpdatesWorkspaceWithSse =
         parsed.data.operations.some((op) => op.module === 'workspace') &&
+        typeof ready.sseBroker?.getConnectedCount === 'function' &&
         ready.sseBroker.getConnectedCount(workspaceId) > 0;
       const needsFullBatchScan = batchTouchesCrmHistoryAsStaff || batchUpdatesWorkspaceWithSse;
 
@@ -2238,6 +2279,7 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
             : visMode;
         if (
           resolved.record.module === 'workspace' &&
+          typeof ready.sseBroker?.getConnectedCount === 'function' &&
           ready.sseBroker.getConnectedCount(workspaceId) > 0
         ) {
           const updatedRecs = allRecs.map((r) =>
@@ -2429,6 +2471,57 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
 
     try {
       const forceFullSnapshot = Boolean((req.body as { forceFullSnapshot?: unknown } | undefined)?.forceFullSnapshot);
+      const requestedMode = (req.body as { mode?: unknown } | undefined)?.mode;
+      if (deps.stage2DriveSyncEngine) {
+        const s2Status = await deps.stage2DriveSyncEngine
+          .getDriveSyncStatus(workspaceId)
+          .catch(() => null);
+        const isStage2Active = Boolean(
+          s2Status &&
+            (s2Status.driveConnectionStatus === 'ready' ||
+              s2Status.driveConnectionStatus === 'connected' ||
+              s2Status.driveConnectionStatus === 'provisioning' ||
+              s2Status.driveConnectionStatus === 'needs_reconnect')
+        );
+        if (isStage2Active && requestedMode === 'stage1') {
+          res.status(409).json({
+            ok: false,
+            errorCode: 'stage2_workspace_protected',
+            error:
+              'This workspace uses Stage 2 Google Drive BYOS sync. Stage 1 archival is disabled to protect operational records.',
+          });
+          return;
+        }
+        if (isStage2Active) {
+          const s2Result = await deps.stage2DriveSyncEngine.syncWorkspaceNow({
+            workspaceId,
+            force: true,
+          });
+          if (s2Result.reconnectRequired || s2Result.errorCode === 'DRIVE_RECONNECT_REQUIRED') {
+            res.status(401).json({ ok: false, stage: 2, archived: false, ...s2Result });
+            return;
+          }
+          if (
+            s2Result.errorCode === 'DRIVE_CONNECTION_NOT_READY' ||
+            s2Result.errorCode === 'SYNC_IN_PROGRESS' ||
+            s2Result.errorCode === 'MEMBER_FOLDER_NOT_PROVISIONED'
+          ) {
+            res.status(409).json({ ok: false, stage: 2, archived: false, ...s2Result });
+            return;
+          }
+          if (s2Result.failedCollections.length > 0 || s2Result.errorCode) {
+            res.status(502).json({ ok: false, stage: 2, archived: false, ...s2Result });
+            return;
+          }
+          res.json({
+            ok: true,
+            stage: 2,
+            archived: s2Result.synced,
+            ...s2Result,
+          });
+          return;
+        }
+      }
       const result = await ready.archiveEngine.archiveWorkspaceNow(
         workspaceId,
         forceFullSnapshot ? { forceFullSnapshot: true } : undefined
@@ -2451,6 +2544,155 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
       });
     } catch (err) {
       handleSyncRouteError(res, err, 'Failed to archive workspace data to cloud storage.');
+    }
+  });
+
+  // 8. Stage 2 Google Drive BYOS Honest Status (Staff scoped to own folder metadata only)
+  router.get('/api/workspaces/:workspaceId/sync/drive-status', async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!deps.isValidWorkspaceId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const auth = await deps.verifyWorkspaceCaller(req, res, workspaceId, {
+      requireActivePass: false,
+    });
+    if (!auth) return;
+    if (!deps.stage2DriveSyncEngine) {
+      res.status(503).json({
+        code: deps.postgresConfigError ? 'POSTGRES_CONFIG_ERROR' : 'STAGE2_SYNC_UNAVAILABLE',
+        error: 'Stage 2 Google Drive synchronization is unavailable (PostgreSQL not configured).',
+      });
+      return;
+    }
+    try {
+      const isAdmin = isCallerAdmin({
+        role: auth.teamCaller.role,
+        isMaster: auth.teamCaller.isMaster,
+      });
+      const status = await deps.stage2DriveSyncEngine.getDriveSyncStatus(
+        workspaceId,
+        isAdmin ? undefined : { scopeToOwnerUid: auth.caller.uid }
+      );
+      res.json({
+        ok: true,
+        ...status,
+      });
+    } catch (err) {
+      handleSyncRouteError(res, err, 'Unable to read Google Drive synchronization status.');
+    }
+  });
+
+  // 9. Stage 2 Manual Drive Sync Trigger (Admin: workspace; Staff: strictly own member folder)
+  router.post('/api/workspaces/:workspaceId/sync/drive-sync-now', async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!deps.isValidWorkspaceId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const auth = await deps.verifyWorkspaceCaller(req, res, workspaceId, {
+      requireActivePass: false,
+    });
+    if (!auth) return;
+    if (!deps.stage2DriveSyncEngine) {
+      res.status(503).json({
+        code: deps.postgresConfigError ? 'POSTGRES_CONFIG_ERROR' : 'STAGE2_SYNC_UNAVAILABLE',
+        error: 'Stage 2 Google Drive synchronization is unavailable (PostgreSQL not configured).',
+      });
+      return;
+    }
+    try {
+      const isAdmin = isCallerAdmin({
+        role: auth.teamCaller.role,
+        isMaster: auth.teamCaller.isMaster,
+      });
+      const force = Boolean((req.body as { force?: unknown } | undefined)?.force);
+      const result = await deps.stage2DriveSyncEngine.syncWorkspaceNow({
+        workspaceId,
+        force,
+        // Never trust body ownerUid/userId — Staff is strictly scoped to own folder
+        restrictToOwnerUid: isAdmin ? undefined : auth.caller.uid,
+      });
+      if (result.reconnectRequired || result.errorCode === 'DRIVE_RECONNECT_REQUIRED') {
+        res.status(401).json({ ok: false, ...result });
+        return;
+      }
+      if (
+        result.errorCode === 'DRIVE_CONNECTION_NOT_READY' ||
+        result.errorCode === 'SYNC_IN_PROGRESS' ||
+        result.errorCode === 'MEMBER_FOLDER_NOT_PROVISIONED'
+      ) {
+        res.status(409).json({ ok: false, ...result });
+        return;
+      }
+      if (result.failedCollections.length > 0 || result.errorCode) {
+        res.status(502).json({ ok: false, ...result });
+        return;
+      }
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      handleSyncRouteError(res, err, 'Failed to synchronize CRM changes to Google Drive.');
+    }
+  });
+
+  // 10. Stage 2 Controlled Reconcile From Google Drive (Company Admin Only, default preview)
+  const reconcileBodySchema = z
+    .object({
+      applyMode: z.enum(['preview', 'fill_missing']).default('preview'),
+    })
+    .strict();
+
+  router.post('/api/workspaces/:workspaceId/sync/drive-reconcile', async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!deps.isValidWorkspaceId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const auth = await deps.verifyWorkspaceCaller(req, res, workspaceId, {
+      requireCompanyAdmin: true,
+      requireActivePass: false,
+    });
+    if (!auth) return;
+    if (!deps.stage2DriveSyncEngine) {
+      res.status(503).json({
+        code: deps.postgresConfigError ? 'POSTGRES_CONFIG_ERROR' : 'STAGE2_SYNC_UNAVAILABLE',
+        error: 'Stage 2 Google Drive reconciliation is unavailable (PostgreSQL not configured).',
+      });
+      return;
+    }
+    const parsed = reconcileBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Invalid reconcile options.',
+      });
+      return;
+    }
+    try {
+      const diff = await deps.stage2DriveSyncEngine.reconcileFromDrive({
+        workspaceId,
+        applyMode: parsed.data.applyMode,
+        actorUid: auth.caller.uid,
+      });
+      res.json({ ok: true, ...diff });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/401|expired|revoked|BYOS_AUTH_EXPIRED/i.test(msg)) {
+        res.status(401).json({
+          ok: false,
+          code: 'DRIVE_RECONNECT_REQUIRED',
+          error: 'Google Drive authorization expired or was revoked. Please reconnect Google Drive.',
+        });
+        return;
+      }
+      if (/BYOS_DISCONNECTED/i.test(msg)) {
+        res.status(409).json({
+          ok: false,
+          code: 'DRIVE_CONNECTION_NOT_READY',
+          error: 'Google Drive is not connected for this workspace.',
+        });
+        return;
+      }
+      handleSyncRouteError(res, err, 'Failed to reconcile CRM data from Google Drive.');
     }
   });
 

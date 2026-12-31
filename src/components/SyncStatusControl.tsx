@@ -63,7 +63,7 @@ export const SyncStatusControl: React.FC<SyncStatusControlProps> = ({
 }) => {
   const [open, setOpen] = useState(false);
   const [archivingManual, setArchivingManual] = useState(false);
-  const [manualFeedback, setManualFeedback] = useState<string | null>(null);
+  const [manualFeedback, setManualFeedback] = useState<{ text: string; isError: boolean } | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -106,6 +106,14 @@ export const SyncStatusControl: React.FC<SyncStatusControlProps> = ({
           shortLabel: `Recovery (${syncUiState.openConflicts.length})`,
           toneClass:
             'bg-amber-50 dark:bg-amber-950/70 border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-100',
+          Icon: AlertTriangle,
+        };
+      case 'drive-sync-failed':
+        return {
+          label: 'Drive sync failed (saved in PostgreSQL)',
+          shortLabel: 'Drive Failed',
+          toneClass:
+            'bg-rose-50 dark:bg-rose-950/60 border-rose-300 dark:border-rose-800 text-rose-900 dark:text-rose-200',
           Icon: AlertTriangle,
         };
       case 'drive-needs-reconnect':
@@ -208,11 +216,12 @@ export const SyncStatusControl: React.FC<SyncStatusControlProps> = ({
     setManualFeedback(null);
     try {
       const res = await onArchiveNow();
-      setManualFeedback(
-        res.ok
-          ? `Verified backup completed to ${cloudLabel}.`
-          : res.message || 'Archive failed — data remains safely in team sync.'
-      );
+      setManualFeedback({
+        text: res.ok
+          ? res.message || `Verified backup completed to ${cloudLabel}.`
+          : res.message || 'Archive failed — data remains safely in team sync.',
+        isError: !res.ok,
+      });
     } finally {
       setArchivingManual(false);
     }
@@ -265,24 +274,109 @@ export const SyncStatusControl: React.FC<SyncStatusControlProps> = ({
               </span>
             </div>
             {isCloudProvider && (
-              <div className="flex items-center justify-between">
-                <span className="text-slate-500 dark:text-slate-400">Last verified Drive save</span>
-                <span className="font-medium tabular-nums">
-                  {formatShortTimestamp(syncUiState.lastVerifiedBackupAt)}
-                </span>
-              </div>
-            )}
-            {isCloudProvider && (
-              <div className="flex items-center justify-between">
-                <span className="text-slate-500 dark:text-slate-400">
-                  {formatIdleDurationLabel(idleMinutes)} idle persistence
-                </span>
-                <span className="font-medium tabular-nums">
-                  {state === 'backed-up'
-                    ? 'Up to date'
-                    : formatRemainingWindow(syncUiState.msUntilArchival, idleMinutes)}
-                </span>
-              </div>
+              <>
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-500 dark:text-slate-400">Drive connection</span>
+                  <span
+                    className={`font-semibold ${
+                      syncUiState.driveReconnectRequired ||
+                      syncUiState.driveConnectionStatus === 'needs_reconnect'
+                        ? 'text-rose-700 dark:text-rose-300'
+                        : syncUiState.driveConnectionStatus === 'ready' ||
+                            syncUiState.driveConnectionStatus === 'connected'
+                          ? 'text-emerald-700 dark:text-emerald-300'
+                          : 'text-slate-700 dark:text-slate-200'
+                    }`}
+                  >
+                    {syncUiState.driveReconnectRequired ||
+                    syncUiState.driveConnectionStatus === 'needs_reconnect'
+                      ? 'Reconnect required'
+                      : syncUiState.driveConnectionStatus === 'ready' ||
+                          syncUiState.driveConnectionStatus === 'connected'
+                        ? 'Connected'
+                        : syncUiState.driveConnectionStatus === 'provisioning'
+                          ? 'Provisioning...'
+                          : syncUiState.driveConnectionStatus === 'disconnected'
+                            ? 'Disconnected'
+                            : 'Configured'}
+                  </span>
+                </div>
+                {syncUiState.driveSyncStatus && (
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-500 dark:text-slate-400">Drive sync status</span>
+                    <span
+                      className={`font-semibold ${
+                        syncUiState.driveSyncStatus === 'needs_reconnect' ||
+                        syncUiState.driveSyncStatus === 'failed'
+                          ? 'text-rose-700 dark:text-rose-300'
+                          : syncUiState.driveSyncStatus === 'synced'
+                            ? 'text-emerald-700 dark:text-emerald-300'
+                            : 'text-slate-700 dark:text-slate-200'
+                      }`}
+                    >
+                      {syncUiState.driveSyncStatus === 'synced'
+                        ? 'Synced & verified'
+                        : syncUiState.driveSyncStatus === 'syncing'
+                          ? 'Syncing...'
+                          : syncUiState.driveSyncStatus === 'pending'
+                            ? 'Pending sync'
+                            : syncUiState.driveSyncStatus === 'failed'
+                              ? 'Failed (retrying)'
+                              : syncUiState.driveSyncStatus === 'needs_reconnect'
+                                ? 'Paused — reconnect Drive'
+                                : 'Idle'}
+                    </span>
+                  </div>
+                )}
+                <div className="flex items-center justify-between">
+                  <span className="text-slate-500 dark:text-slate-400">Last verified Drive save</span>
+                  <span className="font-medium tabular-nums">
+                    {formatShortTimestamp(syncUiState.lastVerifiedBackupAt)}
+                    {syncUiState.parquetCodec ? ` · ${syncUiState.parquetCodec}` : ''}
+                  </span>
+                </div>
+                {(typeof syncUiState.pendingDriveOpsCount === 'number' ||
+                  typeof syncUiState.failedDriveOpsCount === 'number') && (
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-500 dark:text-slate-400">Drive changes</span>
+                    <span className="font-medium tabular-nums">
+                      {syncUiState.pendingDriveOpsCount ?? 0} pending
+                      {(syncUiState.failedDriveOpsCount ?? 0) > 0
+                        ? ` · ${syncUiState.failedDriveOpsCount} failed`
+                        : ''}
+                    </span>
+                  </div>
+                )}
+                {syncUiState.driveNextRetryAt && (syncUiState.failedDriveOpsCount ?? 0) > 0 && (
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-500 dark:text-slate-400">Next Drive retry</span>
+                    <span className="font-medium tabular-nums">
+                      {formatShortTimestamp(syncUiState.driveNextRetryAt)}
+                    </span>
+                  </div>
+                )}
+                {syncUiState.driveSyncStatus ||
+                (syncUiState.driveConnectionStatus &&
+                  syncUiState.driveConnectionStatus !== 'not_provisioned') ? (
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-500 dark:text-slate-400">Sync mode</span>
+                    <span className="font-medium text-slate-800 dark:text-slate-100">
+                      Continuous PostgreSQL → Drive
+                    </span>
+                  </div>
+                ) : (
+                  <div className="flex items-center justify-between">
+                    <span className="text-slate-500 dark:text-slate-400">
+                      {formatIdleDurationLabel(idleMinutes)} idle persistence
+                    </span>
+                    <span className="font-medium tabular-nums">
+                      {state === 'backed-up'
+                        ? 'Up to date'
+                        : formatRemainingWindow(syncUiState.msUntilArchival, idleMinutes)}
+                    </span>
+                  </div>
+                )}
+              </>
             )}
             {(syncUiState.restoreError || state === 'pg-unavailable') && (
               <p className="p-2 rounded-lg bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200 text-[11px] leading-relaxed">
@@ -290,14 +384,20 @@ export const SyncStatusControl: React.FC<SyncStatusControlProps> = ({
                   'Unable to connect to your CRM database. Changes have not been confirmed as saved.'}
               </p>
             )}
-            {syncUiState.archivalError && (
+            {(syncUiState.archivalError || syncUiState.driveLastError) && (
               <p className="p-2 rounded-lg bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200 text-[11px] leading-relaxed">
-                {syncUiState.archivalError}
+                {syncUiState.driveLastError || syncUiState.archivalError}
               </p>
             )}
             {manualFeedback && (
-              <p className="p-2 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-[11px] leading-relaxed">
-                {manualFeedback}
+              <p
+                className={`p-2 rounded-lg border text-[11px] leading-relaxed ${
+                  manualFeedback.isError
+                    ? 'bg-rose-50 dark:bg-rose-950/50 border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200'
+                    : 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
+                }`}
+              >
+                {manualFeedback.text}
               </p>
             )}
           </div>
@@ -333,25 +433,43 @@ export const SyncStatusControl: React.FC<SyncStatusControlProps> = ({
                 <button
                   type="button"
                   data-testid="sync-archive-now-btn"
-                  disabled={archivingManual || state === 'archiving' || state === 'verifying-backup'}
+                  disabled={
+                    archivingManual ||
+                    state === 'archiving' ||
+                    state === 'verifying-backup' ||
+                    state === 'drive-needs-reconnect'
+                  }
                   onClick={() => void handleManualArchive()}
                   className="flex-1 h-8 px-3 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
                 >
-                  {archivingManual ? 'Archiving...' : 'Archive now'}
+                  {archivingManual
+                    ? 'Syncing...'
+                    : syncUiState.driveSyncStatus
+                      ? 'Sync to Drive'
+                      : 'Archive now'}
                 </button>
               )}
             </div>
 
-            {(state === 'drive-needs-reconnect' || !isCloudProvider) && (
+            {(state === 'drive-needs-reconnect' ||
+              syncUiState.driveReconnectRequired ||
+              !isCloudProvider) && (
               <button
                 type="button"
+                data-testid="sync-reconnect-drive-btn"
                 onClick={() => {
                   setOpen(false);
                   onOpenStorageSettings();
                 }}
-                className="w-full h-8 px-3 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-medium cursor-pointer"
+                className={`w-full h-8 px-3 rounded-lg text-xs font-semibold cursor-pointer ${
+                  state === 'drive-needs-reconnect' || syncUiState.driveReconnectRequired
+                    ? 'bg-rose-600 hover:bg-rose-700 text-white'
+                    : 'border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 font-medium'
+                }`}
               >
-                Open storage settings
+                {state === 'drive-needs-reconnect' || syncUiState.driveReconnectRequired
+                  ? 'Reconnect Google Drive'
+                  : 'Open storage settings'}
               </button>
             )}
           </div>

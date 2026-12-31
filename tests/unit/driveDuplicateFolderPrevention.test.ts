@@ -308,7 +308,7 @@ describe('P0: Duplicate Google Drive workspace folder prevention', () => {
     });
     await Promise.all(
       Array.from({ length: 4 }, (_, i) =>
-        srvTransport.writeFileConditional(`meta/doc-${i}.json`, JSON.stringify({ i }))
+        srvTransport.writeFileConditional(`user_${realUid}/doc-${i}.json`, JSON.stringify({ i }))
       )
     );
 

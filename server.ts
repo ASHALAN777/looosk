@@ -81,7 +81,6 @@ import {
 import {
   AiUserLockManager,
   createInMemoryLockBackend,
-  createIoRedisLockBackend,
   createPooledRedisLockBackend,
   createResilientAiLockManager,
 } from './src/lib/redisLock.ts';
@@ -316,6 +315,10 @@ import {
   createCloudArchiveEngine,
   type CloudArchiveEngine,
 } from './src/lib/cloudArchiveEngine.ts';
+import {
+  createStage2DriveSyncEngine,
+  type Stage2DriveSyncEngine,
+} from './src/lib/stage2DriveSyncEngine.ts';
 import { createSyncApiRouter } from './src/lib/syncApiRouter.ts';
 import { resolveDrivePersistenceIdleConfig } from './src/lib/drivePersistenceConfig.ts';
 import { globalSyncTimingRecorder } from './src/lib/syncTimingTelemetry.ts';
@@ -1461,10 +1464,12 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
 
     const isBinaryAttachmentUpload =
-      req.method === 'POST' && /^\/workspaces\/[^/]+\/byos\/files\/upload$/.test(req.path);
+      req.method === 'POST' &&
+      (/^\/workspaces\/[^/]+\/byos\/files\/upload$/.test(req.path) ||
+       /^\/byos\/[^/]+\/drive\/upload$/.test(req.path));
     const isEmptyBodySyncAction =
       req.method === 'POST' &&
-      /^\/workspaces\/[^/]+\/sync\/(?:archive-now|sse-ticket)$/.test(req.path) &&
+      /^\/workspaces\/[^/]+\/sync\/(?:archive-now|sse-ticket|drive-sync-now|drive-reconcile)$/.test(req.path) &&
       !req.headers['content-type'] &&
       (!req.headers['content-length'] || req.headers['content-length'] === '0') &&
       !req.headers['transfer-encoding'];
@@ -2437,6 +2442,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       byosCoordinator,
       oauthFetch: oauthFetchImpl,
       getOAuthCreds,
+      getStage2DriveRepository: () => workspaceDriveRepositoryRef,
       onNeedsReconnect: async (wsId, reason) => {
         if (workspaceDriveRepositoryRef) {
           await workspaceDriveRepositoryRef
@@ -2531,9 +2537,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
   const driveRedisLockBackend =
     !options.workspaceDriveProvisioner && redisPool.isConfigured()
       ? createPooledRedisLockBackend(redisPool, 'driveLock')
-      : !options.workspaceDriveProvisioner && resolvedAiRedisConfig?.configured
-        ? createIoRedisLockBackend(undefined, resolvedAiRedisConfig)
-        : null;
+      : null;
   const driveDistributedLock = driveRedisLockBackend
     ? createWorkspaceDistributedLockRunner({ lockBackend: driveRedisLockBackend })
     : undefined;
@@ -2545,12 +2549,20 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           repository: workspaceDriveRepository,
           fetchImpl: oauthFetchImpl,
           withDistributedLock: driveDistributedLock,
+          withPgAdvisoryLock: postgresExecutor
+            ? (lockKey, fn) => postgresExecutor.withAdvisoryLock(lockKey, fn)
+            : undefined,
         })
       : null);
   const ensureWorkspaceDriveProvisionerReady = async () => {
     if (!workspaceDriveProvisioner) return null;
     if (postgresExecutor && !pgMigrationsApplied) {
-      await ensurePgMigrations().catch(() => undefined);
+      await ensurePgMigrations().catch((err) => {
+        console.warn(
+          '[drive] PostgreSQL migration check failed before Drive provisioning:',
+          redactSecretsForLog(err instanceof Error ? err.message : String(err))
+        );
+      });
     }
     return workspaceDriveProvisioner;
   };
@@ -2578,40 +2590,109 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         archiveInactivityMs: resolvedArchiveInactivityMs,
       })
     : null;
+  const postgresSyncHub = syncHub;
   const syncSseBroker: SyncSseBroker | null = postgresExecutor
     ? (options.syncSseBroker ?? createSyncSseBroker())
     : null;
-  const archiveRedisLock = redisPool.isConfigured()
+
+  const commitAndBroadcastSyncOp = async (params: {
+    workspaceId: string;
+    actorUid: string;
+    actorName: string;
+    module: string;
+    recordId: string;
+    opType: 'create' | 'update' | 'delete' | 'restore';
+    payload: Record<string, unknown>;
+    operationId?: string;
+    baseRevision?: number;
+    ownerUid?: string;
+  }): Promise<{ operationId: string; sequenceNumber: number } | null> => {
+    if (!syncHub) return null;
+    try {
+      const opId =
+        params.operationId ||
+        `op_${params.module}_${params.recordId}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+      const record = await syncHub.commitOperation({
+        workspaceId: params.workspaceId,
+        operationId: opId,
+        actorUid: params.actorUid,
+        actorName: params.actorName,
+        module: params.module,
+        recordId: params.recordId,
+        opType: params.opType,
+        baseRevision: params.baseRevision ?? 0,
+        payload: params.payload,
+      });
+      syncSseBroker?.publishOperation(
+        {
+          operationId: opId,
+          workspaceId: params.workspaceId,
+          sequenceNumber: record.sequenceNumber,
+          actorUid: params.actorUid,
+          actorName: params.actorName,
+          module: params.module,
+          recordId: params.recordId,
+          opType: params.opType,
+          baseRevision: params.baseRevision ?? 0,
+          resultingRevision: record.revision,
+          payload: params.payload,
+          changedFields: Object.keys(params.payload),
+          createdAt: new Date().toISOString(),
+          schemaVersion: 1,
+        },
+        'all'
+      );
+      return { operationId: opId, sequenceNumber: record.sequenceNumber };
+    } catch (err) {
+      console.warn(`[syncHub] Failed to commit ${params.module} sync operation:`, err);
+      return null;
+    }
+  };
+  const archiveRedisLockBackend = redisPool.isConfigured()
+    ? createPooledRedisLockBackend(redisPool, 'archiveLock')
+    : null;
+  const archiveRedisLock = archiveRedisLockBackend
     ? {
         async withLock<T>(
           key: string,
           fn: () => Promise<T>,
           ttlMs = 120_000
-        ): Promise<{ acquired: boolean; result?: T }> {
+        ): Promise<{
+          acquired: boolean;
+          result?: T;
+          unavailable?: boolean;
+          errorReason?: 'busy' | 'connection_failed' | 'timeout' | 'unavailable';
+          errorMessage?: string;
+        }> {
           const token = crypto.randomBytes(16).toString('hex');
-          const [setRes] = await redisPool
-            .executePipeline([['SET', key, token, 'PX', String(ttlMs), 'NX']], 'archiveLock')
-            .catch(() => [null]);
-          if (setRes !== 'OK') {
-            return { acquired: false };
+          let acquired = false;
+          try {
+            acquired = await archiveRedisLockBackend.setNxPx(key, token, ttlMs);
+          } catch (err) {
+            const safeMsg = redactSecretsForLog(err instanceof Error ? err.message : String(err));
+            const lower = safeMsg.toLowerCase();
+            const errorReason: 'connection_failed' | 'timeout' | 'unavailable' =
+              /timeout|timed out|etimedout/.test(lower)
+                ? 'timeout'
+                : /econnrefused|econnreset|enetunreach|ehostunreach|enotfound|socket|closed|connect|quota|limit/.test(lower)
+                  ? 'connection_failed'
+                  : 'unavailable';
+            return {
+              acquired: false,
+              unavailable: true,
+              errorReason,
+              errorMessage: safeMsg,
+            };
+          }
+          if (!acquired) {
+            return { acquired: false, unavailable: false, errorReason: 'busy' };
           }
           try {
             const result = await fn();
             return { acquired: true, result };
           } finally {
-            await redisPool
-              .executePipeline(
-                [
-                  [
-                    'EVAL',
-                    'if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("del", KEYS[1]) else return 0 end',
-                    '1',
-                    key,
-                    token,
-                  ],
-                ],
-                'archiveLock'
-              )
+            await archiveRedisLockBackend
+              .compareAndDelete(key, token)
               .catch(() => undefined);
           }
         },
@@ -2629,16 +2710,35 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         })
       : null;
 
+  const stage2DriveSyncEngine: Stage2DriveSyncEngine | null =
+    postgresExecutor && syncHub && workspaceDriveRepository
+      ? createStage2DriveSyncEngine({
+          executor: postgresExecutor,
+          repository: workspaceDriveRepository,
+          syncHub,
+          getAccessToken: async (workspaceId) => {
+            const tok = await serverByosBroker.getValidGoogleAccessToken(workspaceId);
+            return { accessToken: tok.accessToken, email: tok.email };
+          },
+          nowMs: options.syncClock,
+          redisLock: archiveRedisLock,
+        })
+      : null;
+
   app.locals.postgresExecutor = postgresExecutor;
   app.locals.postgresConfigError = postgresConfigError;
   app.locals.syncSseBroker = syncSseBroker;
   app.locals.cloudArchiveEngine = cloudArchiveEngine;
+  app.locals.stage2DriveSyncEngine = stage2DriveSyncEngine;
 
   const shouldStartArchiveScheduler =
     options.startArchiveScheduler ??
     (process.env.NODE_ENV !== 'test' && process.env.VITEST !== 'true');
   if (cloudArchiveEngine && shouldStartArchiveScheduler) {
     cloudArchiveEngine.startBackgroundScheduler();
+  }
+  if (stage2DriveSyncEngine && shouldStartArchiveScheduler) {
+    stage2DriveSyncEngine.startBackgroundScheduler();
   }
   const masterTokenVerifier =
     options.verifyMasterToken ||
@@ -2717,7 +2817,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           } | null;
           const fields = doc?.fields || {};
           const suspended = Boolean(fields.suspended?.booleanValue);
-          const ownerId = String(fields.ownerId?.stringValue || '');
+          const ownerId = String(fields.ownerId?.stringValue || fields.ownerUid?.stringValue || '');
           const licenseExpiresAt = fields.licenseExpiresAt?.timestampValue
             ? coerceDateOrNull(fields.licenseExpiresAt.timestampValue)
             : null;
@@ -7595,19 +7695,28 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           }
         }
       } catch (folderErr) {
+        const isAuthFailure =
+          (folderErr instanceof WorkspaceDriveAccessError &&
+            (folderErr.status === 401 || folderErr.code === 'DRIVE_RECONNECT_REQUIRED')) ||
+          (folderErr instanceof ByosBrokerError &&
+            (folderErr.status === 401 || folderErr.code === 'BYOS_AUTH_EXPIRED'));
         const folderErrorCode =
           folderErr instanceof DriveFolderRepairError
             ? folderErr.code
-            : 'DRIVE_FOLDER_VERIFICATION_FAILED';
+            : folderErr instanceof WorkspaceDriveAccessError || folderErr instanceof ByosBrokerError
+              ? folderErr.code
+              : 'DRIVE_FOLDER_VERIFICATION_FAILED';
         const folderMessage = sanitizeExternalText(
           folderErr instanceof Error ? folderErr.message : String(folderErr),
           280
         );
-        // Never leave PG claiming ready when folder verification fails
+        const nextConnectionStatus = isAuthFailure ? 'needs_reconnect' : 'provisioning_failed';
+        // Never leave PG claiming ready when folder verification fails; preserve valid OAuth token on non-auth errors.
         if (workspaceDriveRepository) {
           await workspaceDriveRepository
-            .markConnectionStatus(pending.workspaceId, 'needs_reconnect', {
+            .markConnectionStatus(pending.workspaceId, nextConnectionStatus, {
               lastError: folderMessage || folderErrorCode,
+              connectedByUserId: pending.uid,
             })
             .catch(() => undefined);
         }
@@ -7625,7 +7734,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           errorCode: folderErrorCode,
         });
         res
-          .status(502)
+          .status(isAuthFailure ? 401 : 502)
           .type('text/html')
           .send(
             renderOAuthCallbackHtml(
@@ -7633,9 +7742,14 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
                 type: 'VEYLO_OAUTH_ERROR',
                 provider: 'google-drive',
                 errorCode: folderErrorCode,
+                connectionStatus: nextConnectionStatus,
+                tokenStored: Boolean(effectiveRefreshToken),
+                retryableProvisioning: !isAuthFailure && Boolean(effectiveRefreshToken),
                 error:
                   folderMessage ||
-                  'Google Drive authorization succeeded, but verifying the canonical Veylo CRM folder failed. Please retry connecting.',
+                  (isAuthFailure
+                    ? 'Google Drive authorization failed. Please reconnect Google Drive.'
+                    : 'Google Drive token was saved, but creating/verifying the workspace folder hierarchy failed. You can retry folder provisioning without re-authorizing Google.'),
               },
               targetOrigin
             )
@@ -7918,6 +8032,74 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         return;
       }
 
+      // Check Stage 2 PostgreSQL Drive registry first (canonical workspace-rooted hierarchy).
+      const stage2Repo = workspaceDriveRepository;
+      if (stage2Repo) {
+        const stage2Snap = await stage2Repo.getWorkspaceFolderSnapshot(workspaceId).catch(() => null);
+        const s2Conn = stage2Snap?.connection ?? null;
+        if (s2Conn && s2Conn.connectionStatus !== 'disconnected') {
+          const adminMember =
+            stage2Snap?.memberFolders.find((m) => m.userId === caller.uid) ??
+            stage2Snap?.memberFolders.find((m) => m.memberRole === 'company_admin') ??
+            null;
+          const stage2Verified = Boolean(
+            (s2Conn.connectionStatus === 'ready' || s2Conn.connectionStatus === 'connected') &&
+              s2Conn.rootFolderId &&
+              s2Conn.workspaceRootFolderId &&
+              s2Conn.membersFolderId &&
+              adminMember?.provisionStatus === 'completed' &&
+              adminMember.crmFolderId
+          );
+          const s2Status = s2Conn.connectionStatus;
+          const s2ErrorCode = stage2Verified
+            ? null
+            : s2Status === 'needs_reconnect'
+              ? 'DRIVE_RECONNECT_REQUIRED'
+              : s2Status === 'provisioning_failed'
+                ? 'DRIVE_PROVISIONING_FAILED'
+                : s2Status === 'provisioning'
+                  ? 'DRIVE_PROVISIONING_IN_PROGRESS'
+                  : 'DRIVE_FOLDER_NOT_VERIFIED';
+
+          res.status(200).json({
+            ok: true,
+            connected: stage2Verified,
+            tokenAvailable: true,
+            accountEmail: stored.email,
+            drivePersistenceIdleMinutes: resolvedDrivePersistenceIdleMinutes,
+            provisioningStatus: s2Status,
+            retryableProvisioning: s2Status === 'provisioning_failed',
+            credentialHealth: {
+              status: s2Status === 'needs_reconnect' ? 'error' : 'healthy',
+              keyConfigured: keyDiag.configured,
+              keyVersion: stored.keyVersion,
+              errorCode: s2Status === 'needs_reconnect' ? 'DRIVE_RECONNECT_REQUIRED' : null,
+            },
+            folderCheck: {
+              verified: stage2Verified,
+              stage2: true,
+              rootFolderId: s2Conn.rootFolderId,
+              workspaceRootFolderId: s2Conn.workspaceRootFolderId,
+              membersFolderId: s2Conn.membersFolderId,
+              adminFolderId: adminMember?.memberRootFolderId ?? null,
+              adminCrmFolderId: adminMember?.crmFolderId ?? null,
+              hierarchyVersion: 3,
+              repairReason: s2Conn.lastError || null,
+            },
+            errorCode: s2ErrorCode,
+            message: stage2Verified
+              ? 'Google Drive token and Stage 2 workspace folder hierarchy are verified.'
+              : s2Conn.lastError ||
+                (s2Status === 'provisioning_failed'
+                  ? 'Google Drive token is stored, but Stage 2 workspace folder provisioning failed. Retry provisioning without re-authorizing Google.'
+                  : s2Status === 'provisioning'
+                    ? 'Google Drive token is stored, and Stage 2 workspace folder provisioning is still in progress.'
+                    : 'Google Drive token is stored, but Stage 2 workspace folder verification has not completed yet.'),
+          });
+          return;
+        }
+      }
+
       const folderRecord = await serverByosBroker
         .getFolderRegistry()
         .getRecord(workspaceId)
@@ -7940,6 +8122,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         tokenAvailable: true,
         accountEmail: stored.email,
         drivePersistenceIdleMinutes: resolvedDrivePersistenceIdleMinutes,
+        provisioningStatus: connected ? 'ready' : repairRequired ? 'provisioning_failed' : 'pending',
+        retryableProvisioning: Boolean(stored.refreshToken && !connected),
         credentialHealth: {
           status: 'healthy',
           keyConfigured: keyDiag.configured,
@@ -7948,6 +8132,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         },
         folderCheck: {
           verified: folderVerified,
+          stage2: false,
           rootFolderId,
           adminFolderId,
           hierarchyVersion: folderRecord?.registryVersion ?? 2,
@@ -7961,7 +8146,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         message: connected
           ? 'Google Drive token and canonical two-level folders are verified.'
           : folderRecord?.repairReason ||
-            'Google Drive token is stored, but canonical two-level folder verification has not passed yet.',
+            'Google Drive token is stored, but canonical folder verification has not passed yet.',
       });
     } catch (err) {
       if (err instanceof ByosCredentialStoreError) {
@@ -8197,7 +8382,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       res.status(403).json({ error: 'Forbidden: workspace access denied.' });
       return null;
     }
-    const isAdmin = isMaster || caller.role !== 'company_staff';
+    const isAdmin = isMaster || (caller.role !== 'company_staff' && caller.role !== 'admin_staff');
     if (opts.requireAdmin && !isAdmin) {
       res.status(403).json({ error: 'Forbidden: only Company Admins may perform this action.' });
       return null;
@@ -8726,6 +8911,117 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     const nowIso = new Date().toISOString();
     let updatedBooking = { ...params.booking, updatedAtIso: nowIso };
     try {
+      if (workspaceDriveRepositoryRef && syncHub) {
+        try {
+          const stage2Conn = await workspaceDriveRepositoryRef.getConnection(params.workspaceId);
+          if (stage2Conn?.status === 'active') {
+            const [contactsRecs, companiesRecs, dealsRecs, activitiesRecs] = await Promise.all([
+              syncHub.listRecordsSince(params.workspaceId, 0, { module: 'contacts' }),
+              syncHub.listRecordsSince(params.workspaceId, 0, { module: 'companies' }),
+              syncHub.listRecordsSince(params.workspaceId, 0, { module: 'deals' }),
+              syncHub.listRecordsSince(params.workspaceId, 0, { module: 'activities' }),
+            ]);
+            const syntheticSnapshot: WorkspaceBackupSnapshot = {
+              companies: companiesRecs.filter((r) => !r.isDeleted).map((r) => r.data as any),
+              contacts: contactsRecs.filter((r) => !r.isDeleted).map((r) => r.data as any),
+              deals: dealsRecs.filter((r) => !r.isDeleted).map((r) => r.data as any),
+              activities: activitiesRecs.filter((r) => !r.isDeleted).map((r) => r.data as any),
+            };
+            const applied = applySchedulerBookingToCrmSnapshot({
+              snapshot: syntheticSnapshot,
+              booking: updatedBooking,
+              createLeadDeal: params.createLeadDeal,
+              action: params.action,
+            });
+
+            const hostUid = params.booking.hostUid;
+            const hostName = params.booking.hostName || 'Host';
+
+            if (applied.nextSnapshot.companies.length > 0) {
+              const comp = applied.nextSnapshot.companies[0];
+              if (comp && !syntheticSnapshot.companies.some((c) => c.id === comp.id)) {
+                await commitAndBroadcastSyncOp({
+                  workspaceId: params.workspaceId,
+                  actorUid: hostUid,
+                  actorName: hostName,
+                  module: 'companies',
+                  recordId: comp.id,
+                  opType: 'create',
+                  payload: comp as any,
+                  ownerUid: hostUid,
+                });
+              }
+            }
+
+            const targetContact = applied.nextSnapshot.contacts.find((c) => c.id === applied.contactId);
+            if (targetContact) {
+              const existingRec = contactsRecs.find((r) => r.recordId === applied.contactId);
+              await commitAndBroadcastSyncOp({
+                workspaceId: params.workspaceId,
+                actorUid: hostUid,
+                actorName: hostName,
+                module: 'contacts',
+                recordId: applied.contactId,
+                opType: existingRec ? 'update' : 'create',
+                baseRevision: existingRec ? existingRec.revision : 0,
+                payload: targetContact as any,
+                ownerUid: hostUid,
+              });
+            }
+
+            if (applied.dealId) {
+              const targetDeal = applied.nextSnapshot.deals.find((d) => d.id === applied.dealId);
+              if (targetDeal) {
+                const existingDealRec = dealsRecs.find((r) => r.recordId === applied.dealId);
+                await commitAndBroadcastSyncOp({
+                  workspaceId: params.workspaceId,
+                  actorUid: hostUid,
+                  actorName: hostName,
+                  module: 'deals',
+                  recordId: applied.dealId,
+                  opType: existingDealRec ? 'update' : 'create',
+                  baseRevision: existingDealRec ? existingDealRec.revision : 0,
+                  payload: targetDeal as any,
+                  ownerUid: hostUid,
+                });
+              }
+            }
+
+            if (applied.activityId) {
+              const targetActivity = applied.nextSnapshot.activities.find((a) => a.id === applied.activityId);
+              if (targetActivity) {
+                const existingActRec = activitiesRecs.find((r) => r.recordId === applied.activityId);
+                await commitAndBroadcastSyncOp({
+                  workspaceId: params.workspaceId,
+                  actorUid: hostUid,
+                  actorName: hostName,
+                  module: 'activities',
+                  recordId: applied.activityId,
+                  opType: existingActRec ? 'update' : 'create',
+                  baseRevision: existingActRec ? existingActRec.revision : 0,
+                  payload: targetActivity as any,
+                  ownerUid: hostUid,
+                });
+              }
+            }
+
+            updatedBooking = {
+              ...updatedBooking,
+              crmSyncState: 'verified_byos',
+              crmSyncError: null,
+              linkedContactId: applied.contactId,
+              linkedActivityId: applied.activityId,
+              linkedDealId: applied.dealId ?? updatedBooking.linkedDealId ?? null,
+            };
+            await googleCalendarBookingStore.saveBooking(updatedBooking);
+            await googleCalendarBookingStore.ackPendingSpool(params.workspaceId, updatedBooking.id);
+            return updatedBooking;
+          }
+        } catch (stage2Err) {
+          console.warn('[syncBookingToCustomerByos] Stage 2 sync failed, checking fallback:', stage2Err);
+        }
+      }
+
       const modeInfo = await serverByosBroker.teamHubAdapter.getPersistenceMode(params.workspaceId);
       if (modeInfo.mode === 'cloud_byos_server_brokered') {
         const res = await serverByosBroker.mutateBrokeredWorkspaceWithRetry({
@@ -9371,6 +9667,19 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     };
 
     const saved = await googleCalendarBookingStore.upsertBookingLink(record);
+    if (syncHub) {
+      await commitAndBroadcastSyncOp({
+        workspaceId: ctx.workspaceId,
+        actorUid: ctx.caller.uid,
+        actorName: ctx.caller.displayName || ctx.caller.email || 'Host',
+        module: 'bookingLinks',
+        recordId: saved.id,
+        opType: existing ? 'update' : 'create',
+        baseRevision: existing ? 1 : 0,
+        payload: saved as unknown as Record<string, unknown>,
+        ownerUid: saved.hostUid,
+      });
+    }
     const baseUrl = resolveAppBaseUrl(req).replace(/\/+$/, '');
     res.status(existing ? 200 : 201).json({
       ok: true,
@@ -9441,6 +9750,19 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       updatedAtIso: new Date().toISOString(),
     };
     const saved = await googleCalendarBookingStore.upsertBookingLink(updated);
+    if (syncHub) {
+      await commitAndBroadcastSyncOp({
+        workspaceId: ctx.workspaceId,
+        actorUid: ctx.caller.uid,
+        actorName: ctx.caller.displayName || ctx.caller.email || 'Host',
+        module: 'bookingLinks',
+        recordId: saved.id,
+        opType: 'update',
+        baseRevision: 1,
+        payload: saved as unknown as Record<string, unknown>,
+        ownerUid: saved.hostUid,
+      });
+    }
     const baseUrl = resolveAppBaseUrl(req).replace(/\/+$/, '');
     res.json({
       ok: true,
@@ -9465,6 +9787,19 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       publicToken: `bk_${crypto.randomBytes(12).toString('base64url')}`,
       updatedAtIso: new Date().toISOString(),
     });
+    if (syncHub) {
+      await commitAndBroadcastSyncOp({
+        workspaceId: ctx.workspaceId,
+        actorUid: ctx.caller.uid,
+        actorName: ctx.caller.displayName || ctx.caller.email || 'Host',
+        module: 'bookingLinks',
+        recordId: saved.id,
+        opType: 'update',
+        baseRevision: 1,
+        payload: saved as unknown as Record<string, unknown>,
+        ownerUid: saved.hostUid,
+      });
+    }
     const baseUrl = resolveAppBaseUrl(req).replace(/\/+$/, '');
     res.json({
       ok: true,
@@ -9480,6 +9815,18 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     if (!ctx) return;
     const linkId = String(req.params.linkId || '').trim();
     await googleCalendarBookingStore.deleteBookingLink(ctx.workspaceId, linkId);
+    if (syncHub) {
+      await commitAndBroadcastSyncOp({
+        workspaceId: ctx.workspaceId,
+        actorUid: ctx.caller.uid,
+        actorName: ctx.caller.displayName || ctx.caller.email || 'Host',
+        module: 'bookingLinks',
+        recordId: linkId,
+        opType: 'delete',
+        payload: { id: linkId, deleted: true },
+        ownerUid: ctx.caller.uid,
+      });
+    }
     res.json({ ok: true });
   });
 
@@ -10817,15 +11164,62 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           updatedAtIso: statusSnapshot.updatedAtIso || new Date().toISOString(),
         });
       }
+      let driveProvisioning: {
+        status: string;
+        foldersVerified: boolean;
+        workspaceRootFolderId: string | null;
+        lastError: string | null;
+      } | null = null;
+      if (statusSnapshot.activeProvider === 'google-drive' && workspaceDriveRepository) {
+        const s2Conn = await workspaceDriveRepository.getConnection(workspaceId).catch(() => null);
+        if (s2Conn) {
+          driveProvisioning = {
+            status: s2Conn.connectionStatus,
+            foldersVerified:
+              (s2Conn.connectionStatus === 'ready' || s2Conn.connectionStatus === 'connected') &&
+              Boolean(s2Conn.workspaceRootFolderId && s2Conn.membersFolderId),
+            workspaceRootFolderId: s2Conn.workspaceRootFolderId,
+            lastError: s2Conn.lastError,
+          };
+        }
+      }
+      let stage1FoldersVerified: boolean | null = null;
+      if (statusSnapshot.activeProvider === 'google-drive' && !driveProvisioning) {
+        const legacyFolderRecord = await serverByosBroker
+          .getFolderRegistry()
+          .getRecord(workspaceId)
+          .catch(() => null);
+        if (legacyFolderRecord) {
+          stage1FoldersVerified = Boolean(
+            legacyFolderRecord.rootFolderId &&
+              (legacyFolderRecord.adminFolderId ||
+                Object.keys(legacyFolderRecord.memberFolderIds || {}).length > 0) &&
+              legacyFolderRecord.verificationStatus === 'verified' &&
+              legacyFolderRecord.status !== 'repair_required'
+          );
+        }
+      }
+      const effectiveConnected =
+        statusSnapshot.activeProvider === 'google-drive'
+          ? driveProvisioning
+            ? googleRefreshTokenStored && driveProvisioning.foldersVerified
+            : stage1FoldersVerified !== null
+              ? googleRefreshTokenStored && stage1FoldersVerified
+              : false
+          : statusSnapshot.activeProvider !== 'none';
       res.json({
         workspaceId,
-        connected: statusSnapshot.activeProvider !== 'none',
+        connected: effectiveConnected,
+        byosStage: driveProvisioning ? 2 : 1,
+        tokenStored:
+          statusSnapshot.activeProvider === 'google-drive' ? googleRefreshTokenStored : null,
         activeProvider: statusSnapshot.activeProvider === 'none' ? null : statusSnapshot.activeProvider,
         accountEmail: statusSnapshot.accountEmail,
         deviceLabel: statusSnapshot.deviceLabel,
         persistenceMode: statusSnapshot.persistenceMode,
         refreshTokenStored:
           statusSnapshot.activeProvider === 'google-drive' ? googleRefreshTokenStored : null,
+        driveProvisioning,
         credentialErrorCode,
         supportedProviders: ['google-drive', 'local-folder'],
         connections,
@@ -11665,9 +12059,26 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       res.status(403).json({ error: 'Forbidden: workspace access denied.' });
       return null;
     }
-    if (opts.requireCompanyAdmin && !isMaster && caller.role !== 'company_admin') {
-      res.status(403).json({ error: 'Forbidden: only Company Admins may perform this action.' });
-      return null;
+    if (opts.requireCompanyAdmin && !isMaster) {
+      let authorizedCompanyAdmin = false;
+      if (caller.role !== 'company_staff' && caller.role !== 'admin_staff') {
+        if (caller.role === 'company_admin' && (!caller.companyId || caller.companyId === workspaceId)) {
+          authorizedCompanyAdmin = true;
+        } else {
+          authorizedCompanyAdmin = await verifyWorkspaceOwnerCaller(caller, workspaceId, idToken);
+        }
+      }
+      if (!authorizedCompanyAdmin && caller.role !== 'admin_staff') {
+        // Check authoritative TeamHub member role for promoted Company Admins whose token lacks custom role claim
+        const liveMember = teamHubService.getOrSeedWorkspace(workspaceId).members.get(caller.uid);
+        if (liveMember && liveMember.status === 'active' && liveMember.systemRole === 'company_admin') {
+          authorizedCompanyAdmin = true;
+        }
+      }
+      if (!authorizedCompanyAdmin) {
+        res.status(403).json({ error: 'Forbidden: only Company Admins may perform this action.' });
+        return null;
+      }
     }
     if ((opts.requireActivePass ?? enforcePaidPassOnRoutes) && !isMaster) {
       const access = await resolveWorkspaceAccessState(workspaceId, idToken);
@@ -12929,6 +13340,17 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       const role = teamHubService.createOrUpdateCustomRole(workspaceId, auth.teamCaller, parsed.data);
       const persisted = await teamHubService.persistWorkspace(workspaceId);
       syncSseBroker?.disconnectWorkspaceNonAdmins(workspaceId, 'permissions_changed');
+      if (syncHub) {
+        await commitAndBroadcastSyncOp({
+          workspaceId,
+          actorUid: auth.caller.uid,
+          actorName: auth.caller.name || auth.caller.email || 'Admin',
+          module: 'customRoles',
+          recordId: role.id,
+          opType: 'create',
+          payload: role as unknown as Record<string, unknown>,
+        });
+      }
       res.status(201).json({ ok: true, role, persistenceMode: persisted.mode });
     } catch (err) {
       handleTeamRouteError(res, err, 'Unable to save custom role.');
@@ -12952,6 +13374,17 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       const out = teamHubService.deleteCustomRole(workspaceId, auth.teamCaller, roleId);
       const persisted = await teamHubService.persistWorkspace(workspaceId);
       syncSseBroker?.disconnectWorkspaceNonAdmins(workspaceId, 'permissions_changed');
+      if (syncHub) {
+        await commitAndBroadcastSyncOp({
+          workspaceId,
+          actorUid: auth.caller.uid,
+          actorName: auth.caller.name || auth.caller.email || 'Admin',
+          module: 'customRoles',
+          recordId: roleId,
+          opType: 'delete',
+          payload: { id: roleId, deleted: true },
+        });
+      }
       res.json({ ok: true, ...out, persistenceMode: persisted.mode });
     } catch (err) {
       handleTeamRouteError(res, err, 'Unable to delete custom role.');
@@ -13007,6 +13440,17 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       await teamHubService.hydrateWorkspace(workspaceId);
       const teamSettings = teamHubService.updateTeamSettings(workspaceId, auth.teamCaller, parsed.data);
       const persisted = await teamHubService.persistWorkspace(workspaceId);
+      if (syncHub) {
+        await commitAndBroadcastSyncOp({
+          workspaceId,
+          actorUid: auth.caller.uid,
+          actorName: auth.caller.name || auth.caller.email || 'Admin',
+          module: 'teamSettings',
+          recordId: 'team_settings',
+          opType: 'update',
+          payload: teamSettings as unknown as Record<string, unknown>,
+        });
+      }
       res.json({ ok: true, teamSettings, persistenceMode: persisted.mode });
     } catch (err) {
       handleTeamRouteError(res, err, 'Unable to update Team Hub settings.');
@@ -13059,6 +13503,19 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       await teamHubService.hydrateWorkspace(workspaceId);
       const created = await teamHubService.createScopedShares(workspaceId, auth.teamCaller, parsed.data);
       await teamHubService.persistWorkspace(workspaceId);
+      if (syncHub) {
+        for (const share of created) {
+          await commitAndBroadcastSyncOp({
+            workspaceId,
+            actorUid: auth.caller.uid,
+            actorName: auth.caller.name || auth.caller.email || 'User',
+            module: 'teamShares',
+            recordId: share.id,
+            opType: 'create',
+            payload: share as unknown as Record<string, unknown>,
+          });
+        }
+      }
       res.status(201).json({ ok: true, shares: created });
     } catch (err) {
       handleTeamRouteError(res, err, 'Unable to create scoped share.');
@@ -13097,6 +13554,51 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       );
       if (parsed.data.action !== 'preview') {
         await teamHubService.persistWorkspace(workspaceId);
+        if (syncHub && out.share) {
+          await commitAndBroadcastSyncOp({
+            workspaceId,
+            actorUid: auth.caller.uid,
+            actorName: auth.caller.name || auth.caller.email || 'User',
+            module: 'teamShares',
+            recordId: out.share.id,
+            opType: 'update',
+            payload: out.share as unknown as Record<string, unknown>,
+          });
+          if (parsed.data.action === 'accept' || parsed.data.action === 'revoke') {
+            try {
+              const moduleMap: Record<string, string> = { contact: 'contacts', deal: 'deals', company: 'companies' };
+              const targetModule = moduleMap[out.share.entityType];
+              if (targetModule) {
+                const existing = await syncHub.getRecordByKey(workspaceId, targetModule, out.share.entityId);
+                if (existing && !existing.isDeleted && existing.data) {
+                  const recData = { ...existing.data };
+                  const prevShared: string[] = Array.isArray(recData.sharedWithUids) ? recData.sharedWithUids : [];
+                  let nextShared = [...prevShared];
+                  if (parsed.data.action === 'accept') {
+                    if (!nextShared.includes(out.share.recipientUid)) {
+                      nextShared.push(out.share.recipientUid);
+                    }
+                  } else if (parsed.data.action === 'revoke') {
+                    nextShared = nextShared.filter((u) => u !== out.share.recipientUid);
+                  }
+                  recData.sharedWithUids = nextShared;
+                  await commitAndBroadcastSyncOp({
+                    workspaceId,
+                    actorUid: auth.caller.uid,
+                    actorName: auth.caller.name || auth.caller.email || 'User',
+                    module: targetModule,
+                    recordId: out.share.entityId,
+                    opType: 'update',
+                    baseRevision: existing.revision,
+                    payload: recData,
+                  });
+                }
+              }
+            } catch (linkErr) {
+              console.warn('[teamShares] Failed to sync linked record sharedWithUids:', linkErr);
+            }
+          }
+        }
       }
       res.json({ ok: true, ...out });
     } catch (err) {
@@ -13148,6 +13650,41 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       await teamHubService.hydrateWorkspace(workspaceId);
       const assignment = teamHubService.assignLead(workspaceId, auth.teamCaller, parsed.data);
       const persisted = await teamHubService.persistWorkspace(workspaceId);
+      if (syncHub) {
+        await commitAndBroadcastSyncOp({
+          workspaceId,
+          actorUid: auth.caller.uid,
+          actorName: auth.caller.name || auth.caller.email || 'Admin',
+          module: 'teamAssignments',
+          recordId: assignment.id,
+          opType: 'create',
+          payload: assignment as unknown as Record<string, unknown>,
+        });
+        if (assignment.assigneeUid) {
+          try {
+            const existing = await syncHub.getRecordByKey(workspaceId, 'contacts', assignment.leadId);
+            if (existing && !existing.isDeleted && existing.data) {
+              const recData = {
+                ...existing.data,
+                assigneeUid: assignment.assigneeUid,
+                assignedAt: assignment.assignedAt,
+              };
+              await commitAndBroadcastSyncOp({
+                workspaceId,
+                actorUid: auth.caller.uid,
+                actorName: auth.caller.name || auth.caller.email || 'Admin',
+                module: 'contacts',
+                recordId: assignment.leadId,
+                opType: 'update',
+                baseRevision: existing.revision,
+                payload: recData,
+              });
+            }
+          } catch (assignErr) {
+            console.warn('[teamAssignments] Failed to sync contact assignee:', assignErr);
+          }
+        }
+      }
       res.status(201).json({ ok: true, assignment, persistenceMode: persisted.mode });
     } catch (err) {
       handleTeamRouteError(res, err, 'Unable to assign lead.');
@@ -13174,6 +13711,17 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       await teamHubService.hydrateWorkspace(workspaceId);
       const out = teamHubService.setRoundRobinEnabled(workspaceId, auth.teamCaller, parsed.data.roundRobinEnabled);
       const persisted = await teamHubService.persistWorkspace(workspaceId);
+      if (syncHub) {
+        await commitAndBroadcastSyncOp({
+          workspaceId,
+          actorUid: auth.caller.uid,
+          actorName: auth.caller.name || auth.caller.email || 'Admin',
+          module: 'teamSettings',
+          recordId: 'team_settings',
+          opType: 'update',
+          payload: { roundRobinEnabled: parsed.data.roundRobinEnabled },
+        });
+      }
       res.json({ ok: true, ...out, persistenceMode: persisted.mode });
     } catch (err) {
       handleTeamRouteError(res, err, 'Unable to update round-robin setting.');
@@ -13225,6 +13773,17 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       await teamHubService.hydrateWorkspace(workspaceId);
       const transfer = await teamHubService.initiateOwnershipTransfer(workspaceId, auth.teamCaller, parsed.data);
       await teamHubService.persistWorkspace(workspaceId);
+      if (syncHub) {
+        await commitAndBroadcastSyncOp({
+          workspaceId,
+          actorUid: auth.caller.uid,
+          actorName: auth.caller.name || auth.caller.email || 'User',
+          module: 'teamTransfers',
+          recordId: transfer.id,
+          opType: 'create',
+          payload: transfer as unknown as Record<string, unknown>,
+        });
+      }
       res.status(201).json({ ok: true, transfer });
     } catch (err) {
       handleTeamRouteError(res, err, 'Unable to initiate ownership transfer.');
@@ -13275,6 +13834,45 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       await teamHubService.hydrateWorkspace(workspaceId);
       const transfer = await teamHubService.verifyAndCommitTransfer(workspaceId, auth.teamCaller, transferId, parsed.data);
       const persisted = await teamHubService.persistWorkspace(workspaceId);
+      if (syncHub) {
+        await commitAndBroadcastSyncOp({
+          workspaceId,
+          actorUid: auth.caller.uid,
+          actorName: auth.caller.name || auth.caller.email || 'User',
+          module: 'teamTransfers',
+          recordId: transfer.id,
+          opType: 'update',
+          payload: transfer as unknown as Record<string, unknown>,
+        });
+        if (transfer.newOwnerUid) {
+          try {
+            const moduleMap: Record<string, string> = { contact: 'contacts', deal: 'deals', company: 'companies' };
+            const targetModule = moduleMap[transfer.entityType];
+            if (targetModule) {
+              const existing = await syncHub.getRecordByKey(workspaceId, targetModule, transfer.entityId);
+              if (existing && !existing.isDeleted && existing.data) {
+                const recData = {
+                  ...existing.data,
+                  ownerId: transfer.newOwnerUid,
+                  ownerName: transfer.newOwnerName || existing.data.ownerName,
+                };
+                await commitAndBroadcastSyncOp({
+                  workspaceId,
+                  actorUid: auth.caller.uid,
+                  actorName: auth.caller.name || auth.caller.email || 'User',
+                  module: targetModule,
+                  recordId: transfer.entityId,
+                  opType: 'update',
+                  baseRevision: existing.revision,
+                  payload: recData,
+                });
+              }
+            }
+          } catch (transErr) {
+            console.warn('[teamTransfers] Failed to sync transferred record owner:', transErr);
+          }
+        }
+      }
       res.json({ ok: true, transfer, persistenceMode: persisted.mode });
     } catch (err) {
       handleTeamRouteError(res, err, 'Unable to verify destination transfer.');
@@ -13293,6 +13891,17 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     try {
       const transfer = await teamHubService.cancelTransfer(workspaceId, auth.teamCaller, transferId);
       await teamHubService.persistWorkspace(workspaceId);
+      if (syncHub) {
+        await commitAndBroadcastSyncOp({
+          workspaceId,
+          actorUid: auth.caller.uid,
+          actorName: auth.caller.name || auth.caller.email || 'User',
+          module: 'teamTransfers',
+          recordId: transfer.id,
+          opType: 'update',
+          payload: transfer as unknown as Record<string, unknown>,
+        });
+      }
       res.json({ ok: true, transfer });
     } catch (err) {
       handleTeamRouteError(res, err, 'Unable to cancel transfer.');
@@ -13392,6 +14001,17 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       await teamHubService.hydrateWorkspace(workspaceId);
       const attestation = teamHubService.recordMemberAttestation(workspaceId, auth.teamCaller, parsed.data);
       const persisted = await teamHubService.persistWorkspace(workspaceId);
+      if (syncHub) {
+        await commitAndBroadcastSyncOp({
+          workspaceId,
+          actorUid: auth.caller.uid,
+          actorName: auth.caller.name || auth.caller.email || 'User',
+          module: 'teamAttestations',
+          recordId: `attest_${attestation.uid}_${Date.now()}`,
+          opType: 'create',
+          payload: attestation as unknown as Record<string, unknown>,
+        });
+      }
       res.json({ ok: true, attestation, persistenceMode: persisted.mode });
     } catch (err) {
       handleTeamRouteError(res, err, 'Unable to record performance attestation.');
@@ -14202,6 +14822,55 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
   });
 
+  // Admin-only idempotent retry for Stage 2 folder provisioning using stored OAuth token (no re-OAuth popup needed).
+  app.post('/api/byos/:workspaceId/drive/provision-retry', authInviteRouteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!isValidFirestoreId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, {
+      requireCompanyAdmin: true,
+      requireActivePass: false,
+    });
+    if (!auth) return;
+    const stage2Provisioner = await ensureWorkspaceDriveProvisionerReady();
+    if (!stage2Provisioner) {
+      res.status(503).json({
+        code: 'POSTGRES_DRIVE_REGISTRY_UNAVAILABLE',
+        error: 'PostgreSQL Drive folder registry is not configured on this server.',
+      });
+      return;
+    }
+    try {
+      const tokenCtx = await serverByosBroker.getValidGoogleAccessToken(workspaceId);
+      const provisioned = await stage2Provisioner.provisionWorkspaceRootAndAdmin({
+        workspaceId,
+        adminUid: auth.caller.uid,
+        googleAccountId: tokenCtx.email,
+        encryptedRefreshTokenReference: tokenCtx.tokenRef,
+        accessToken: tokenCtx.accessToken,
+      });
+      const pendingMembers = await stage2Provisioner.provisionPendingMembersAfterConnect({
+        workspaceId,
+        accessToken: tokenCtx.accessToken,
+      });
+      res.status(200).json({
+        ok: true,
+        ...provisioned,
+        pendingMembers,
+      });
+    } catch (err) {
+      if (err instanceof WorkspaceDriveAccessError || err instanceof ByosBrokerError || err instanceof DriveFolderRepairError) {
+        res.status(err.status).json({ code: err.code, error: err.message });
+        return;
+      }
+      res.status(500).json({
+        error: redactSecretsForLog(err instanceof Error ? err.message : 'Unable to retry Drive folder provisioning.'),
+      });
+    }
+  });
+
   app.post(
     '/api/byos/:workspaceId/drive/upload',
     workspaceWriteLimiter,
@@ -14256,7 +14925,10 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         });
         return;
       }
-      const filename = String(req.query.filename || req.headers['x-filename'] || '').trim();
+      const filename =
+        safeDecodeHeader(req.headers['x-attachment-filename']) ||
+        safeDecodeHeader(req.headers['x-filename']) ||
+        String(req.query.filename || '').trim();
       if (!filename) {
         res.status(400).json({ error: 'filename query parameter or X-Filename header is required.' });
         return;
@@ -14271,6 +14943,35 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         res.status(400).json({ error: 'Non-empty binary or CSV request body is required.' });
         return;
       }
+
+      const rawMime =
+        safeDecodeHeader(req.headers['x-attachment-mime']) ||
+        String(req.headers['content-type'] || 'application/octet-stream').trim();
+      const rawAttachmentId = safeDecodeHeader(req.headers['x-attachment-id']) || undefined;
+      const rawLinkedEntityType = safeDecodeHeader(req.headers['x-linked-entity-type']) || undefined;
+      const rawLinkedEntityId = safeDecodeHeader(req.headers['x-linked-entity-id']) || undefined;
+      const rawLinkedEntityName = safeDecodeHeader(req.headers['x-linked-entity-name']) || undefined;
+      const rawUploadOpId = safeDecodeHeader(req.headers['x-upload-operation-id']) || undefined;
+      const rawCategory =
+        String(req.query.category || '').trim() ||
+        safeDecodeHeader(req.headers['x-source-category']) ||
+        undefined;
+
+      let validatedMeta;
+      try {
+        validatedMeta = validateAttachmentFileMeta({
+          name: filename,
+          mimeType: rawMime,
+          sizeBytes: bytes.byteLength,
+        });
+      } catch (valErr) {
+        if (valErr instanceof AttachmentValidationError) {
+          res.status(400).json({ code: valErr.code, error: valErr.message });
+          return;
+        }
+        throw valErr;
+      }
+
       const stage2Provisioner = await ensureWorkspaceDriveProvisionerReady();
       if (!stage2Provisioner) {
         res.status(503).json({
@@ -14285,16 +14986,97 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           workspaceId,
           authenticatedUserId: auth.caller.uid,
           subfolder,
-          filename,
-          contentType: String(req.headers['content-type'] || 'application/octet-stream'),
+          filename: validatedMeta.originalName,
+          contentType: validatedMeta.canonicalMimeType,
           bytes,
-          sourceCategory: String(req.query.category || subfolder),
+          sourceCategory: rawCategory || (subfolder === 'imports' ? 'csv_import' : subfolder),
           allowShared: isSharedRequest && isWorkspaceAdmin,
+          uploadOperationId: rawUploadOpId,
           accessToken: tokenCtx.accessToken,
         });
-        res.status(201).json({ ok: true, file: fileRecord });
+
+        const effectiveAttachmentId =
+          rawAttachmentId && /^att_[a-zA-Z0-9_-]{4,64}$/.test(rawAttachmentId)
+            ? rawAttachmentId
+            : `att_${fileRecord.driveFileId.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+        const uploaderName =
+          auth.teamCaller.displayName || auth.caller.displayName || auth.caller.email || 'Team Member';
+        const fileLink: CrmFileLink = {
+          id: effectiveAttachmentId,
+          name: fileRecord.originalFilename,
+          mimeType: fileRecord.contentType,
+          sizeBytes: fileRecord.sizeBytes,
+          provider: 'google-drive',
+          externalId: fileRecord.driveFileId,
+          relativePath: `${fileRecord.subfolderKind}/${fileRecord.originalFilename}`,
+          uploadedAt:
+            typeof fileRecord.createdAt === 'string'
+              ? fileRecord.createdAt
+              : (fileRecord.createdAt as Date).toISOString(),
+          ownerId: fileRecord.ownerUid,
+          ownerName: uploaderName,
+          uploadedByUid: fileRecord.ownerUid,
+          uploadedByName: uploaderName,
+          linkedEntityType: rawLinkedEntityType ? normalizeLinkedEntityType(rawLinkedEntityType) : 'workspace',
+          linkedEntityId: rawLinkedEntityId,
+          linkedEntityName: rawLinkedEntityName,
+          sourceCategory: (fileRecord.sourceCategory as CrmFileSourceCategory) || 'attachment',
+          uploadOperationId: rawUploadOpId,
+          byosStage: 2,
+          driveFileId: fileRecord.driveFileId,
+        };
+
+        if (postgresSyncHub) {
+          try {
+            const opId = rawUploadOpId || `op_file_${fileRecord.driveFileId}_${Date.now()}`;
+            await postgresSyncHub.commitOperation({
+              workspaceId,
+              operationId: opId,
+              actorUid: auth.caller.uid,
+              actorName: uploaderName,
+              module: 'fileLinks',
+              recordId: fileRecord.driveFileId,
+              opType: 'create',
+              baseRevision: 0,
+              payload: fileLink as unknown as Record<string, unknown>,
+            });
+            syncSseBroker?.publishOperation(
+              {
+                operationId: opId,
+                workspaceId,
+                sequenceNumber: 0,
+                actorUid: auth.caller.uid,
+                actorName: uploaderName,
+                module: 'fileLinks',
+                recordId: fileRecord.driveFileId,
+                opType: 'create',
+                baseRevision: 0,
+                resultingRevision: 1,
+                payload: fileLink as unknown as Record<string, unknown>,
+                changedFields: Object.keys(fileLink),
+                createdAt: new Date().toISOString(),
+                schemaVersion: 1,
+              },
+              'all'
+            );
+          } catch (syncErr) {
+            console.warn('[byos] Failed to persist fileLink sync operation:', syncErr);
+          }
+        }
+
+        res.status(201).json({
+          ok: true,
+          file: fileRecord,
+          fileLink,
+          manifestVersionToken: null,
+          deduplicated: Boolean(fileRecord.deduplicated),
+        });
       } catch (err) {
-        if (err instanceof WorkspaceDriveAccessError || err instanceof ByosBrokerError || err instanceof DriveFolderRepairError) {
+        if (
+          err instanceof WorkspaceDriveAccessError ||
+          err instanceof ByosBrokerError ||
+          err instanceof DriveFolderRepairError
+        ) {
           res.status(err.status).json({ code: err.code, error: err.message });
           return;
         }
@@ -14305,7 +15087,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
   );
 
-  // Stage 2: Canonical PostgreSQL-authorized file list, download, and delete endpoints
+  // Stage 2: Canonical PostgreSQL-authorized file list, download, relink, and delete endpoints
   app.get('/api/byos/:workspaceId/drive/files', readEndpointLimiter, async (req, res) => {
     const workspaceId = String(req.params.workspaceId || '').trim();
     if (!isValidFirestoreId(workspaceId)) {
@@ -14341,7 +15123,73 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         subfolder: subfolderRaw,
         includeWorkspaceShared: req.query.includeShared === 'true',
       });
-      res.json({ ok: true, workspaceId, files });
+
+      let fileLinks: CrmFileLink[] = [];
+      if (postgresSyncHub) {
+        try {
+          const recs = await postgresSyncHub.listRecordsSince(workspaceId, 0);
+          const linkRecs = recs.filter((r) => r.module === 'fileLinks' && !r.isDeleted);
+          const linkMap = new Map<string, Record<string, unknown>>();
+          for (const lr of linkRecs) {
+            linkMap.set(lr.recordId, lr.data);
+          }
+          fileLinks = files.map((f) => {
+            const extra = linkMap.get(f.driveFileId) || {};
+            return {
+              id:
+                typeof extra.id === 'string' && extra.id
+                  ? extra.id
+                  : `att_${f.driveFileId.replace(/[^a-zA-Z0-9_-]/g, '_')}`,
+              name: f.originalFilename,
+              mimeType: f.contentType,
+              sizeBytes: f.sizeBytes,
+              provider: 'google-drive',
+              externalId: f.driveFileId,
+              relativePath: `${f.subfolderKind}/${f.originalFilename}`,
+              uploadedAt:
+                typeof f.createdAt === 'string'
+                  ? f.createdAt
+                  : (f.createdAt as Date).toISOString(),
+              ownerId: f.ownerUid,
+              ownerName: typeof extra.ownerName === 'string' ? extra.ownerName : undefined,
+              uploadedByUid: f.ownerUid,
+              uploadedByName: typeof extra.uploadedByName === 'string' ? extra.uploadedByName : undefined,
+              linkedEntityType: (extra.linkedEntityType as CrmFileLinkedEntityType) || 'workspace',
+              linkedEntityId: typeof extra.linkedEntityId === 'string' ? extra.linkedEntityId : undefined,
+              linkedEntityName: typeof extra.linkedEntityName === 'string' ? extra.linkedEntityName : undefined,
+              sourceCategory: (f.sourceCategory as CrmFileSourceCategory) || 'attachment',
+              uploadOperationId: typeof extra.uploadOperationId === 'string' ? extra.uploadOperationId : undefined,
+              byosStage: 2,
+              driveFileId: f.driveFileId,
+            };
+          });
+        } catch {
+          // Fall back to mapping purely from files
+        }
+      }
+      if (fileLinks.length === 0) {
+        fileLinks = files.map((f) => ({
+          id: `att_${f.driveFileId.replace(/[^a-zA-Z0-9_-]/g, '_')}`,
+          name: f.originalFilename,
+          mimeType: f.contentType,
+          sizeBytes: f.sizeBytes,
+          provider: 'google-drive',
+          externalId: f.driveFileId,
+          relativePath: `${f.subfolderKind}/${f.originalFilename}`,
+          uploadedAt:
+            typeof f.createdAt === 'string'
+              ? f.createdAt
+              : (f.createdAt as Date).toISOString(),
+          ownerId: f.ownerUid,
+          uploadedByUid: f.ownerUid,
+          linkedEntityType: 'workspace',
+          sourceCategory: (f.sourceCategory as CrmFileSourceCategory) || 'attachment',
+          byosStage: 2,
+          driveFileId: f.driveFileId,
+        }));
+      }
+
+      res.json({ ok: true, workspaceId, files, fileLinks });
     } catch (err) {
       if (err instanceof WorkspaceDriveAccessError) {
         res.status(err.status).json({ code: err.code, error: err.message });
@@ -14388,7 +15236,10 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       });
       const buf = await out.bytes();
       res.setHeader('Content-Type', out.file.contentType || 'application/octet-stream');
-      res.setHeader('Content-Disposition', `attachment; filename="${out.file.originalFilename.replace(/"/g, '')}"`);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, no-store');
+      const forceDownload = req.query.download === '1' || req.query.download === 'true';
+      res.setHeader('Content-Disposition', formatContentDisposition(out.file.originalFilename, forceDownload));
       res.status(200).send(buf);
     } catch (err) {
       if (err instanceof WorkspaceDriveAccessError || err instanceof ByosBrokerError) {
@@ -14398,6 +15249,94 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       res.status(500).json({
         error: redactSecretsForLog(err instanceof Error ? err.message : 'Unable to download Drive file.'),
       });
+    }
+  });
+
+  app.patch('/api/byos/:workspaceId/drive/files/:driveFileId', workspaceWriteLimiter, async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    const driveFileId = String(req.params.driveFileId || '').trim();
+    if (!isValidFirestoreId(workspaceId) || !driveFileId || driveFileId.length > 200) {
+      res.status(400).json({ error: 'Invalid workspaceId or driveFileId format.' });
+      return;
+    }
+    const auth = await verifyWorkspaceCallerHelper(req, res, workspaceId, {
+      requireCompanyAdmin: false,
+      requireActivePass: false,
+    });
+    if (!auth) return;
+    const isWorkspaceAdmin =
+      auth.teamCaller.role === 'company_admin' ||
+      auth.teamCaller.role === 'master_admin' ||
+      Boolean(auth.teamCaller.isMaster);
+
+    if (!workspaceDriveRepository) {
+      res.status(503).json({ error: 'PostgreSQL repository unavailable.' });
+      return;
+    }
+
+    try {
+      const file = await workspaceDriveRepository.getDriveFileById(workspaceId, driveFileId);
+      if (!file) {
+        res.status(404).json({ code: 'ATTACHMENT_NOT_FOUND', error: 'File not found.' });
+        return;
+      }
+      if (!isWorkspaceAdmin && file.ownerUid !== auth.caller.uid) {
+        res.status(403).json({ code: 'ATTACHMENT_ACCESS_DENIED', error: 'Forbidden: access denied.' });
+        return;
+      }
+
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+      const hasOwnerChange = body.ownerId !== undefined || body.ownerName !== undefined;
+      if (hasOwnerChange && !isWorkspaceAdmin) {
+        res.status(403).json({
+          code: 'ATTACHMENT_REASSIGN_DENIED',
+          error: 'Forbidden: only Company Admins can reassign attachment ownership.',
+        });
+        return;
+      }
+
+      if (postgresSyncHub) {
+        const existingRec = await postgresSyncHub.getRecordByKey(workspaceId, 'fileLinks', driveFileId);
+        const prevData = existingRec?.data || {};
+        const updatedData: Record<string, unknown> = {
+          ...prevData,
+          id: prevData.id || `att_${driveFileId.replace(/[^a-zA-Z0-9_-]/g, '_')}`,
+          name: file.originalFilename,
+          mimeType: file.contentType,
+          sizeBytes: file.sizeBytes,
+          provider: 'google-drive',
+          externalId: driveFileId,
+          relativePath: `${file.subfolderKind}/${file.originalFilename}`,
+          uploadedAt: typeof file.createdAt === 'string' ? file.createdAt : (file.createdAt as Date).toISOString(),
+          uploadedByUid: file.ownerUid,
+          uploadedByName: prevData.uploadedByName || auth.caller.displayName || auth.caller.email,
+          ownerId: body.ownerId !== undefined ? String(body.ownerId).trim() : prevData.ownerId || file.ownerUid,
+          ownerName: body.ownerName !== undefined ? String(body.ownerName).trim() : prevData.ownerName,
+          linkedEntityType: body.linkedEntityType ? normalizeLinkedEntityType(String(body.linkedEntityType)) : prevData.linkedEntityType || 'workspace',
+          linkedEntityId: body.linkedEntityId !== undefined ? String(body.linkedEntityId).trim() || undefined : prevData.linkedEntityId,
+          linkedEntityName: body.linkedEntityName !== undefined ? String(body.linkedEntityName).trim() || undefined : prevData.linkedEntityName,
+        };
+
+        const opId = `op_relink_${driveFileId}_${Date.now()}`;
+        await postgresSyncHub.commitOperation({
+          workspaceId,
+          operationId: opId,
+          actorUid: auth.caller.uid,
+          actorName: auth.teamCaller.displayName || auth.caller.displayName || auth.caller.email || 'Admin',
+          module: 'fileLinks',
+          recordId: driveFileId,
+          opType: existingRec ? 'update' : 'create',
+          baseRevision: existingRec?.currentRevision || 0,
+          payload: updatedData,
+        });
+
+        res.json({ ok: true, fileLink: updatedData, manifestVersionToken: null });
+        return;
+      }
+
+      res.json({ ok: true, manifestVersionToken: null });
+    } catch (err) {
+      res.status(500).json({ error: redactSecretsForLog(err instanceof Error ? err.message : 'Unable to update file link.') });
     }
   });
 
@@ -14434,7 +15373,28 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
         driveFileId,
         accessToken: tokenCtx.accessToken,
       });
-      res.status(200).json({ ok: true, ...result });
+
+      if (postgresSyncHub) {
+        try {
+          const opId = `op_delfile_${driveFileId}_${Date.now()}`;
+          const existingRec = await postgresSyncHub.getRecordByKey(workspaceId, 'fileLinks', driveFileId);
+          await postgresSyncHub.commitOperation({
+            workspaceId,
+            operationId: opId,
+            actorUid: auth.caller.uid,
+            actorName: auth.teamCaller.displayName || auth.caller.displayName || auth.caller.email || 'Member',
+            module: 'fileLinks',
+            recordId: driveFileId,
+            opType: 'delete',
+            baseRevision: existingRec?.currentRevision || 0,
+            payload: { id: driveFileId, deletedAt: new Date().toISOString() },
+          });
+        } catch {
+          // Non-fatal
+        }
+      }
+
+      res.status(200).json({ ok: true, ...result, manifestVersionToken: null });
     } catch (err) {
       if (err instanceof WorkspaceDriveAccessError || err instanceof ByosBrokerError) {
         res.status(err.status).json({ code: err.code, error: err.message });
@@ -14472,6 +15432,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       syncHub,
       sseBroker: syncSseBroker,
       archiveEngine: cloudArchiveEngine,
+      stage2DriveSyncEngine,
       postgresConfigured: Boolean(postgresExecutor),
       postgresConfigError,
       enforcePaidPass: enforcePaidPassOnRoutes,
@@ -14737,6 +15698,10 @@ async function startServer() {
     const archiveEngineRef = app.locals.cloudArchiveEngine as CloudArchiveEngine | null | undefined;
     if (archiveEngineRef) {
       archiveEngineRef.stopBackgroundScheduler();
+    }
+    const stage2SyncRef = app.locals.stage2DriveSyncEngine as Stage2DriveSyncEngine | null | undefined;
+    if (stage2SyncRef) {
+      stage2SyncRef.stopBackgroundScheduler();
     }
     const sseBrokerRef = app.locals.syncSseBroker as SyncSseBroker | null | undefined;
     if (sseBrokerRef) {

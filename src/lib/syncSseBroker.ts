@@ -122,6 +122,50 @@ export function isRecordDataAccessibleToCaller(
     return !recipient || recipient === caller.uid;
   }
 
+  if (moduleName === 'teamShares') {
+    const senderUid = typeof data.senderUid === 'string' ? data.senderUid.trim() : '';
+    const recipientUid = typeof data.recipientUid === 'string' ? data.recipientUid.trim() : '';
+    const ownerUid = typeof fallbackOwnerUid === 'string' ? fallbackOwnerUid.trim() : '';
+    return senderUid === caller.uid || recipientUid === caller.uid || ownerUid === caller.uid;
+  }
+
+  if (moduleName === 'teamTransfers') {
+    const prevUid = typeof data.previousOwnerUid === 'string' ? data.previousOwnerUid.trim() : '';
+    const newUid = typeof data.newOwnerUid === 'string' ? data.newOwnerUid.trim() : '';
+    const reqUid = typeof data.requestedByUid === 'string' ? data.requestedByUid.trim() : '';
+    const ownerUid = typeof fallbackOwnerUid === 'string' ? fallbackOwnerUid.trim() : '';
+    return (
+      prevUid === caller.uid ||
+      newUid === caller.uid ||
+      reqUid === caller.uid ||
+      ownerUid === caller.uid
+    );
+  }
+
+  if (moduleName === 'teamAssignments') {
+    const assignedToUid = typeof data.assignedToUid === 'string' ? data.assignedToUid.trim() : '';
+    const assignedByUid = typeof data.assignedByUid === 'string' ? data.assignedByUid.trim() : '';
+    const ownerUid = typeof fallbackOwnerUid === 'string' ? fallbackOwnerUid.trim() : '';
+    return assignedToUid === caller.uid || assignedByUid === caller.uid || ownerUid === caller.uid;
+  }
+
+  if (moduleName === 'teamAttestations') {
+    const uid = typeof data.uid === 'string' ? data.uid.trim() : '';
+    const ownerUid = typeof fallbackOwnerUid === 'string' ? fallbackOwnerUid.trim() : '';
+    return uid === caller.uid || ownerUid === caller.uid;
+  }
+
+  if (moduleName === 'fileLinks') {
+    const uploadedByUid = typeof data.uploadedByUid === 'string' ? data.uploadedByUid.trim() : '';
+    const ownerId = typeof data.ownerId === 'string' ? data.ownerId.trim() : '';
+    const ownerUid = typeof fallbackOwnerUid === 'string' ? fallbackOwnerUid.trim() : '';
+    return (
+      uploadedByUid === caller.uid ||
+      ownerId === caller.uid ||
+      ownerUid === caller.uid
+    );
+  }
+
   if (moduleName === 'crmHistory') {
     const entityKind = typeof data.entityKind === 'string' ? data.entityKind : '';
     const entityId = typeof data.entityId === 'string' ? data.entityId : '';

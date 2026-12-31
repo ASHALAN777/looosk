@@ -84,6 +84,7 @@ import {
   relinkCrmAttachmentRemote,
   resolveByosConnectionState,
   retryOrphanAttachmentRecovery,
+  setWorkspaceByosStage,
   syncRemoteByosFiles,
   uploadCrmAttachment,
 } from '../lib/byosFiles';
@@ -11169,19 +11170,24 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           if (cancelled) return;
           const brokerConnected = Boolean(statusData.connected);
           const brokerProvider = statusData.activeProvider ?? null;
-          setServerBrokerStatus({ connected: brokerConnected, provider: brokerProvider });
+          const stage: 1 | 2 =
+            statusData.byosStage ?? (statusData.driveProvisioning ? 2 : 1);
+          setWorkspaceByosStage(wsId, stage);
           if (brokerConnected) {
-            const filesResp = await fetch(
-              `/api/workspaces/${encodeURIComponent(wsId)}/byos/files`,
-              { headers }
-            );
+            const filesUrl =
+              stage === 2
+                ? `/api/byos/${encodeURIComponent(wsId)}/drive/files?includeShared=true`
+                : `/api/workspaces/${encodeURIComponent(wsId)}/byos/files`;
+            const filesResp = await fetch(filesUrl, { headers });
             if (filesResp.ok) {
               const filesJson = (await filesResp.json()) as {
                 files?: CrmFileLink[];
+                fileLinks?: CrmFileLink[];
                 manifestVersionToken?: string | null;
               };
-              if (!cancelled && Array.isArray(filesJson.files)) {
-                const sanitized = sanitizeFileLinks(filesJson.files);
+              const rawFiles = filesJson.fileLinks || filesJson.files;
+              if (!cancelled && Array.isArray(rawFiles)) {
+                const sanitized = sanitizeFileLinks(rawFiles);
                 if (typeof filesJson.manifestVersionToken === 'string') {
                   storageProviderRef.current?.setLastManifestVersionToken(
                     filesJson.manifestVersionToken
@@ -11449,38 +11455,91 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       storageProviderRef.current = provider;
       hadConnectedByosRef.current = true;
       setActiveStorageProvider(id);
-      setServerBrokerStatus({
-        connected: id !== 'local-folder',
-        provider: id,
-      });
-      setSyncStatus(provider.getSyncStatus());
-      if (workspace) {
-        await updateWorkspace({ storageProvider: id, storageConnected: true });
+      if (id === 'local-folder') {
+        setServerBrokerStatus({
+          connected: false,
+          provider: id,
+        });
+        setSyncStatus(provider.getSyncStatus());
+        if (workspace) {
+          await updateWorkspace({ storageProvider: id, storageConnected: true });
+        }
+
+        byosSyncPausedRef.current = false;
+        setByosSyncPaused(false);
+        setByosSyncPausedReason(null);
+        autoSyncRef.current?.setPaused(false);
+
+        try {
+          const result = await runResumableByosMigration({
+            workspaceKey,
+            provider,
+            localSnapshot: buildSnapshotPure(),
+            onPhaseChange: (state) => {
+              setMigrationState(state);
+            },
+          });
+          await handleMigrationOutcome(result);
+        } catch (err) {
+          const reason =
+            err instanceof Error ? err.message : 'Unable to reach local storage folder.';
+          byosSyncPausedRef.current = true;
+          setByosSyncPaused(true);
+          setByosSyncPausedReason(reason);
+          autoSyncRef.current?.setPaused(true);
+          setSyncStatus(mapByosErrorToSyncStatus(err));
+        }
+        return;
       }
 
-      byosSyncPausedRef.current = false;
-      setByosSyncPaused(false);
-      setByosSyncPausedReason(null);
-      autoSyncRef.current?.setPaused(false);
+      // Stage 2 Google Drive (online-first PostgreSQL): do NOT run legacy browser-side
+      // runResumableByosMigration (which writes legacy `Veylo CRM / indexes / _journal / *.meta.json`).
+      // Instead, verify server-side OAuth + Stage 2 folder provisioning state directly.
+      let verifiedOnServer = false;
+      let serverStatusError: string | null = null;
+      if (user && activeWorkspaceId) {
+        try {
+          const authHeaders = await getAuthRequestHeaders({ 'X-Workspace-Id': activeWorkspaceId });
+          const statusResp = await fetch(
+            `/api/byos/google/status?workspaceId=${encodeURIComponent(activeWorkspaceId)}`,
+            { headers: authHeaders }
+          );
+          const statusData = (await statusResp.json().catch(() => null)) as {
+            connected?: boolean;
+            message?: string;
+            errorCode?: string | null;
+          } | null;
+          verifiedOnServer = Boolean(statusResp.ok && statusData?.connected);
+          if (!verifiedOnServer && statusData?.message) {
+            serverStatusError = statusData.message;
+          }
+        } catch {
+          verifiedOnServer = false;
+        }
+      }
 
-      try {
-        const result = await runResumableByosMigration({
-          workspaceKey,
-          provider,
-          localSnapshot: buildSnapshotPure(),
-          onPhaseChange: (state) => {
-            setMigrationState(state);
-          },
-        });
-        await handleMigrationOutcome(result);
-      } catch (err) {
+      setServerBrokerStatus({
+        connected: verifiedOnServer,
+        provider: id,
+      });
+      if (workspace) {
+        await updateWorkspace({ storageProvider: id, storageConnected: verifiedOnServer });
+      }
+      if (verifiedOnServer) {
+        byosSyncPausedRef.current = false;
+        setByosSyncPaused(false);
+        setByosSyncPausedReason(null);
+        setSyncStatus('saved');
+        await syncControllerRef.current?.refreshStatus().catch(() => undefined);
+      } else {
         const reason =
-          err instanceof Error ? err.message : 'Unable to reach remote Veylo CRM folder.';
+          serverStatusError ||
+          'Google Drive token was saved, but workspace folder provisioning has not finished verifying yet.';
         byosSyncPausedRef.current = true;
         setByosSyncPaused(true);
         setByosSyncPausedReason(reason);
-        autoSyncRef.current?.setPaused(true);
-        setSyncStatus(mapByosErrorToSyncStatus(err));
+        setSyncStatus('needs-reconnect');
+        await syncControllerRef.current?.refreshStatus().catch(() => undefined);
       }
     },
     [
@@ -11556,7 +11615,30 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       return;
     }
     await ctrl.refreshStatus();
-  }, []);
+    if (!isDemoMode && activeWorkspaceId && activeStorageProvider === 'google-drive') {
+      try {
+        const headers = await getAuthRequestHeaders({ 'X-Workspace-Id': activeWorkspaceId });
+        if (headers.Authorization || headers.authorization) {
+          const resp = await fetch(
+            `/api/byos/${encodeURIComponent(activeWorkspaceId)}/status`,
+            { headers }
+          );
+          if (resp.ok) {
+            const data = (await resp.json()) as {
+              connected?: boolean;
+              activeProvider?: StorageProviderId | null;
+            };
+            setServerBrokerStatus({
+              connected: Boolean(data.connected),
+              provider: data.activeProvider ?? null,
+            });
+          }
+        }
+      } catch {
+        // Non-fatal while offline
+      }
+    }
+  }, [isDemoMode, activeWorkspaceId, activeStorageProvider]);
 
   const getRecordRevision = useCallback<NonNullable<CrmActions['getRecordRevision']>>(
     (module, recordId) => syncControllerRef.current?.getRecordRevision(module, recordId),
@@ -11571,6 +11653,37 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     if (activeStorageProvider === 'none') return;
     setRetryingByosSync(true);
     try {
+      if (activeStorageProvider === 'google-drive' && activeWorkspaceId) {
+        const headers = await getAuthRequestHeaders({
+          'X-Workspace-Id': activeWorkspaceId,
+          'Content-Type': 'application/json',
+        });
+        const retryResp = await fetch(
+          `/api/byos/${encodeURIComponent(activeWorkspaceId)}/drive/provision-retry`,
+          { method: 'POST', headers }
+        );
+        const retryData = (await retryResp.json().catch(() => ({}))) as {
+          ok?: boolean;
+          error?: string;
+          code?: string;
+        };
+        if (!retryResp.ok || !retryData.ok) {
+          throw new Error(
+            retryData.error ||
+              (retryData.code === 'DRIVE_RECONNECT_REQUIRED'
+                ? 'Google Drive authorization expired. Please reconnect Google Drive.'
+                : 'Unable to verify or provision workspace Google Drive folders.')
+          );
+        }
+        setServerBrokerStatus({ connected: true, provider: 'google-drive' });
+        byosSyncPausedRef.current = false;
+        setByosSyncPaused(false);
+        setByosSyncPausedReason(null);
+        setSyncStatus('saved');
+        await syncControllerRef.current?.refreshStatus().catch(() => undefined);
+        return;
+      }
+
       const provider =
         storageProviderRef.current?.id === activeStorageProvider
           ? storageProviderRef.current
@@ -11595,7 +11708,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       await handleMigrationOutcome(result);
     } catch (err) {
       const reason =
-        err instanceof Error ? err.message : 'Unable to reach remote Veylo CRM folder.';
+        err instanceof Error ? err.message : 'Unable to reach Google Drive workspace folder.';
       byosSyncPausedRef.current = true;
       setByosSyncPaused(true);
       setByosSyncPausedReason(reason);
@@ -11607,6 +11720,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
   }, [
     accessContext,
     activeStorageProvider,
+    activeWorkspaceId,
     assertActivePaidPlan,
     buildSnapshotPure,
     workspaceKey,

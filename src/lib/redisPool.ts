@@ -536,6 +536,11 @@ export class RedisConnectionPool {
     } catch (err) {
       this.totalErrors++;
       this.consecutiveFailures++;
+      const safeErr = sanitizeRedisErrorMessage(err, this.config);
+      this.lastConnectionError = safeErr;
+      defaultRedisTelemetry.recordError(component, safeErr, {
+        logPrefix: `[redis:${component}]`,
+      });
       if (this.consecutiveFailures >= 5) {
         this.circuitOpenUntil = Date.now() + 5000;
       }
