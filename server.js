@@ -25736,7 +25736,7 @@ var CANONICAL_MIME_BY_EXT = {
 var ALL_ALLOWED_MIMES = new Set(
   Object.values(ALLOWED_ATTACHMENT_MIMES_BY_EXT).flat()
 );
-var AttachmentValidationError2 = class extends Error {
+var AttachmentValidationError = class extends Error {
   constructor(code, message) {
     super(message);
     this.name = "AttachmentValidationError";
@@ -25763,24 +25763,24 @@ function sanitizeAttachmentFilename(fileName) {
   }
   return cleaned.slice(0, 120);
 }
-function validateAttachmentFileMeta2(input) {
+function validateAttachmentFileMeta(input) {
   const originalName = String(input.name || "").trim().split(/[\\/]/).pop() || "";
   if (!originalName || originalName === "." || originalName === "..") {
-    throw new AttachmentValidationError2("INVALID_FILENAME", "File name is invalid.");
+    throw new AttachmentValidationError("INVALID_FILENAME", "File name is invalid.");
   }
   const sizeBytes = Number(input.sizeBytes);
   if (!Number.isFinite(sizeBytes) || sizeBytes <= 0) {
-    throw new AttachmentValidationError2("EMPTY_FILE", "Cannot attach an empty file.");
+    throw new AttachmentValidationError("EMPTY_FILE", "Cannot attach an empty file.");
   }
   if (sizeBytes > MAX_ATTACHMENT_SIZE_BYTES) {
-    throw new AttachmentValidationError2(
+    throw new AttachmentValidationError(
       "FILE_TOO_LARGE",
       `${originalName} exceeds the 25 MB maximum attachment size limit.`
     );
   }
   const extRaw = extractFileExtension(originalName);
   if (!extRaw || !SUPPORTED_ATTACHMENT_EXTENSIONS.includes(extRaw)) {
-    throw new AttachmentValidationError2(
+    throw new AttachmentValidationError(
       "UNSUPPORTED_FORMAT",
       `Unsupported file format${extRaw ? ` (.${extRaw})` : ""}. Supported formats: ${SUPPORTED_ATTACHMENT_FORMAT_LABEL}.`
     );
@@ -25790,7 +25790,7 @@ function validateAttachmentFileMeta2(input) {
   const allowedMimes = ALLOWED_ATTACHMENT_MIMES_BY_EXT[ext];
   if (rawMime && rawMime !== "application/octet-stream" && rawMime !== "binary/octet-stream") {
     if (!allowedMimes.includes(rawMime)) {
-      throw new AttachmentValidationError2(
+      throw new AttachmentValidationError(
         "MIME_MISMATCH",
         `File MIME type (${rawMime}) does not match the .${ext} file extension.`
       );
@@ -28329,7 +28329,7 @@ function createServerByosBroker(options) {
       if (stage2Repo) {
         try {
           const stage2Conn = await stage2Repo.getConnection(workspaceId);
-          if (stage2Conn?.status === "active") {
+          if (stage2Conn?.connectionStatus === "ready" || stage2Conn?.connectionStatus === "connected") {
             return {
               saved: true,
               mode: "cloud_byos_server_brokered",
@@ -28623,13 +28623,13 @@ function createServerByosBroker(options) {
     async uploadBrokeredAttachment(params) {
       const validated = (() => {
         try {
-          return validateAttachmentFileMeta2({
+          return validateAttachmentFileMeta({
             name: params.fileName,
             mimeType: params.mimeType,
             sizeBytes: params.sizeBytes
           });
         } catch (err) {
-          if (err instanceof AttachmentValidationError2) {
+          if (err instanceof AttachmentValidationError) {
             throw new ByosBrokerError(400, err.code, err.message);
           }
           throw err;
@@ -43198,7 +43198,17 @@ async function createApp(options = {}) {
     if (!syncHub) return null;
     try {
       const opId = params.operationId || `op_${params.module}_${params.recordId}_${Date.now()}_${crypto31.randomBytes(4).toString("hex")}`;
-      const record = await syncHub.commitOperation({
+      let resolvedBaseRevision = params.baseRevision;
+      if (resolvedBaseRevision === void 0 && params.opType !== "create") {
+        const existingHead = await syncHub.getRecordByKey(
+          params.workspaceId,
+          params.module,
+          params.recordId
+        );
+        resolvedBaseRevision = existingHead?.currentRevision ?? 0;
+      }
+      const effectivePayload = params.ownerUid && !params.payload.ownerId && !params.payload.ownerUid ? { ...params.payload, ownerUid: params.ownerUid } : params.payload;
+      const result = await syncHub.commitOperation({
         workspaceId: params.workspaceId,
         operationId: opId,
         actorUid: params.actorUid,
@@ -43206,29 +43216,25 @@ async function createApp(options = {}) {
         module: params.module,
         recordId: params.recordId,
         opType: params.opType,
-        baseRevision: params.baseRevision ?? 0,
-        payload: params.payload
+        baseRevision: resolvedBaseRevision ?? 0,
+        payload: effectivePayload
       });
-      syncSseBroker?.publishOperation(
-        {
-          operationId: opId,
-          workspaceId: params.workspaceId,
-          sequenceNumber: record.sequenceNumber,
-          actorUid: params.actorUid,
-          actorName: params.actorName,
-          module: params.module,
-          recordId: params.recordId,
-          opType: params.opType,
-          baseRevision: params.baseRevision ?? 0,
-          resultingRevision: record.revision,
-          payload: params.payload,
-          changedFields: Object.keys(params.payload),
-          createdAt: (/* @__PURE__ */ new Date()).toISOString(),
-          schemaVersion: 1
-        },
-        "all"
-      );
-      return { operationId: opId, sequenceNumber: record.sequenceNumber };
+      if (result.status === "conflict") {
+        console.warn(
+          `[syncHub] Conflict committing ${params.module}/${params.recordId} (${result.conflict.conflictType})`
+        );
+        return null;
+      }
+      if (result.status === "accepted") {
+        syncSseBroker?.publishOperation(result.operation, "all");
+      }
+      return {
+        operationId: result.operation.operationId,
+        seqNo: result.operation.seqNo,
+        sequenceNumber: result.operation.seqNo,
+        revision: result.record?.currentRevision ?? result.operation.resultingRevision,
+        status: result.status
+      };
     } catch (err) {
       console.warn(`[syncHub] Failed to commit ${params.module} sync operation:`, err);
       return null;
@@ -48479,107 +48485,152 @@ async function createApp(options = {}) {
     let updatedBooking = { ...params.booking, updatedAtIso: nowIso2 };
     try {
       if (workspaceDriveRepositoryRef && syncHub) {
-        try {
-          const stage2Conn = await workspaceDriveRepositoryRef.getConnection(params.workspaceId);
-          if (stage2Conn?.status === "active") {
-            const [contactsRecs, companiesRecs, dealsRecs, activitiesRecs] = await Promise.all([
-              syncHub.listRecordsSince(params.workspaceId, 0, { module: "contacts" }),
-              syncHub.listRecordsSince(params.workspaceId, 0, { module: "companies" }),
-              syncHub.listRecordsSince(params.workspaceId, 0, { module: "deals" }),
-              syncHub.listRecordsSince(params.workspaceId, 0, { module: "activities" })
-            ]);
-            const syntheticSnapshot = {
-              companies: companiesRecs.filter((r) => !r.isDeleted).map((r) => r.data),
-              contacts: contactsRecs.filter((r) => !r.isDeleted).map((r) => r.data),
-              deals: dealsRecs.filter((r) => !r.isDeleted).map((r) => r.data),
-              activities: activitiesRecs.filter((r) => !r.isDeleted).map((r) => r.data)
-            };
-            const applied = applySchedulerBookingToCrmSnapshot({
-              snapshot: syntheticSnapshot,
-              booking: updatedBooking,
-              createLeadDeal: params.createLeadDeal,
-              action: params.action
-            });
-            const hostUid = params.booking.hostUid;
-            const hostName = params.booking.hostName || "Host";
-            if (applied.nextSnapshot.companies.length > 0) {
-              const comp = applied.nextSnapshot.companies[0];
-              if (comp && !syntheticSnapshot.companies.some((c) => c.id === comp.id)) {
-                await commitAndBroadcastSyncOp({
-                  workspaceId: params.workspaceId,
-                  actorUid: hostUid,
-                  actorName: hostName,
-                  module: "companies",
-                  recordId: comp.id,
-                  opType: "create",
-                  payload: comp,
-                  ownerUid: hostUid
-                });
-              }
-            }
-            const targetContact = applied.nextSnapshot.contacts.find((c) => c.id === applied.contactId);
-            if (targetContact) {
-              const existingRec = contactsRecs.find((r) => r.recordId === applied.contactId);
-              await commitAndBroadcastSyncOp({
+        const stage2Conn = await workspaceDriveRepositoryRef.getConnection(params.workspaceId).catch(() => null);
+        const stage2Active = stage2Conn?.connectionStatus === "ready" || stage2Conn?.connectionStatus === "connected";
+        if (stage2Active) {
+          const allRecs = await syncHub.listRecordsSince(params.workspaceId, 0);
+          const companiesRecs = allRecs.filter((r) => r.module === "companies");
+          const contactsRecs = allRecs.filter((r) => r.module === "contacts");
+          const dealsRecs = allRecs.filter((r) => r.module === "deals");
+          const activitiesRecs = allRecs.filter((r) => r.module === "activities");
+          const syntheticSnapshot = {
+            schemaVersion: 2,
+            exportedAt: nowIso2,
+            workspace: {
+              id: params.workspaceId,
+              name: "",
+              industry: "",
+              currency: "USD",
+              monthlyGoal: 0,
+              interfaceMode: "complete",
+              customStages: [],
+              pipelines: [],
+              customFields: [],
+              dashboardLayout: []
+            },
+            companies: companiesRecs.filter((r) => !r.isDeleted).map((r) => r.data),
+            contacts: contactsRecs.filter((r) => !r.isDeleted).map((r) => r.data),
+            deals: dealsRecs.filter((r) => !r.isDeleted).map((r) => r.data),
+            activities: activitiesRecs.filter((r) => !r.isDeleted).map((r) => r.data),
+            campaigns: [],
+            quotes: [],
+            automations: [],
+            bookingLinks: [],
+            teamMembers: []
+          };
+          const applied = applySchedulerBookingToCrmSnapshot({
+            snapshot: syntheticSnapshot,
+            booking: updatedBooking,
+            createLeadDeal: params.createLeadDeal,
+            action: params.action
+          });
+          const hostUid = params.booking.hostUid;
+          const hostName = params.booking.hostName || "Host";
+          const batchOps = [];
+          const opNonce = `${params.booking.id}_${params.action}_${Date.now()}_${crypto31.randomBytes(3).toString("hex")}`;
+          const existingCompanyIds = new Set(syntheticSnapshot.companies.map((c) => c.id));
+          for (const comp of applied.nextSnapshot.companies) {
+            if (comp && !existingCompanyIds.has(comp.id)) {
+              const existingCompRec = companiesRecs.find((r) => r.recordId === comp.id);
+              batchOps.push({
                 workspaceId: params.workspaceId,
+                operationId: `op_sched_comp_${comp.id}_${opNonce}`,
                 actorUid: hostUid,
                 actorName: hostName,
-                module: "contacts",
-                recordId: applied.contactId,
-                opType: existingRec ? "update" : "create",
-                baseRevision: existingRec ? existingRec.revision : 0,
-                payload: targetContact,
-                ownerUid: hostUid
+                module: "companies",
+                recordId: comp.id,
+                opType: existingCompRec ? "update" : "create",
+                baseRevision: existingCompRec ? existingCompRec.currentRevision : 0,
+                payload: {
+                  ...comp,
+                  ownerId: comp.ownerId || hostUid
+                }
               });
             }
-            if (applied.dealId) {
-              const targetDeal = applied.nextSnapshot.deals.find((d) => d.id === applied.dealId);
-              if (targetDeal) {
-                const existingDealRec = dealsRecs.find((r) => r.recordId === applied.dealId);
-                await commitAndBroadcastSyncOp({
-                  workspaceId: params.workspaceId,
-                  actorUid: hostUid,
-                  actorName: hostName,
-                  module: "deals",
-                  recordId: applied.dealId,
-                  opType: existingDealRec ? "update" : "create",
-                  baseRevision: existingDealRec ? existingDealRec.revision : 0,
-                  payload: targetDeal,
-                  ownerUid: hostUid
-                });
-              }
-            }
-            if (applied.activityId) {
-              const targetActivity = applied.nextSnapshot.activities.find((a) => a.id === applied.activityId);
-              if (targetActivity) {
-                const existingActRec = activitiesRecs.find((r) => r.recordId === applied.activityId);
-                await commitAndBroadcastSyncOp({
-                  workspaceId: params.workspaceId,
-                  actorUid: hostUid,
-                  actorName: hostName,
-                  module: "activities",
-                  recordId: applied.activityId,
-                  opType: existingActRec ? "update" : "create",
-                  baseRevision: existingActRec ? existingActRec.revision : 0,
-                  payload: targetActivity,
-                  ownerUid: hostUid
-                });
-              }
-            }
-            updatedBooking = {
-              ...updatedBooking,
-              crmSyncState: "verified_byos",
-              crmSyncError: null,
-              linkedContactId: applied.contactId,
-              linkedActivityId: applied.activityId,
-              linkedDealId: applied.dealId ?? updatedBooking.linkedDealId ?? null
-            };
-            await googleCalendarBookingStore.saveBooking(updatedBooking);
-            await googleCalendarBookingStore.ackPendingSpool(params.workspaceId, updatedBooking.id);
-            return updatedBooking;
           }
-        } catch (stage2Err) {
-          console.warn("[syncBookingToCustomerByos] Stage 2 sync failed, checking fallback:", stage2Err);
+          const targetContact = applied.nextSnapshot.contacts.find((c) => c.id === applied.contactId);
+          if (targetContact) {
+            const existingRec = contactsRecs.find((r) => r.recordId === applied.contactId);
+            batchOps.push({
+              workspaceId: params.workspaceId,
+              operationId: `op_sched_contact_${applied.contactId}_${opNonce}`,
+              actorUid: hostUid,
+              actorName: hostName,
+              module: "contacts",
+              recordId: applied.contactId,
+              opType: existingRec ? "update" : "create",
+              baseRevision: existingRec ? existingRec.currentRevision : 0,
+              payload: {
+                ...targetContact,
+                ownerId: targetContact.ownerId || hostUid
+              }
+            });
+          }
+          if (applied.dealId) {
+            const targetDeal = applied.nextSnapshot.deals.find((d) => d.id === applied.dealId);
+            if (targetDeal) {
+              const existingDealRec = dealsRecs.find((r) => r.recordId === applied.dealId);
+              batchOps.push({
+                workspaceId: params.workspaceId,
+                operationId: `op_sched_deal_${applied.dealId}_${opNonce}`,
+                actorUid: hostUid,
+                actorName: hostName,
+                module: "deals",
+                recordId: applied.dealId,
+                opType: existingDealRec ? "update" : "create",
+                baseRevision: existingDealRec ? existingDealRec.currentRevision : 0,
+                payload: {
+                  ...targetDeal,
+                  ownerId: targetDeal.ownerId || hostUid
+                }
+              });
+            }
+          }
+          if (applied.activityId) {
+            const targetActivity = applied.nextSnapshot.activities.find((a) => a.id === applied.activityId);
+            if (targetActivity) {
+              const existingActRec = activitiesRecs.find((r) => r.recordId === applied.activityId);
+              batchOps.push({
+                workspaceId: params.workspaceId,
+                operationId: `op_sched_act_${applied.activityId}_${opNonce}`,
+                actorUid: hostUid,
+                actorName: hostName,
+                module: "activities",
+                recordId: applied.activityId,
+                opType: existingActRec ? "update" : "create",
+                baseRevision: existingActRec ? existingActRec.currentRevision : 0,
+                payload: {
+                  ...targetActivity,
+                  ownerId: targetActivity.ownerId || hostUid
+                }
+              });
+            }
+          }
+          if (batchOps.length > 0) {
+            const batchResult = await syncHub.commitOperationsBatch(batchOps);
+            const conflicted = batchResult.results.find((r) => r.status === "conflict");
+            if (conflicted && conflicted.status === "conflict") {
+              throw new Error(
+                `Stage 2 booking sync conflict on ${conflicted.conflict.module}/${conflicted.conflict.recordId}`
+              );
+            }
+            for (const r of batchResult.results) {
+              if (r.status === "accepted") {
+                syncSseBroker?.publishOperation(r.operation, "all");
+              }
+            }
+          }
+          updatedBooking = {
+            ...updatedBooking,
+            crmSyncState: "verified_byos",
+            crmSyncError: null,
+            linkedContactId: applied.contactId,
+            linkedActivityId: applied.activityId,
+            linkedDealId: applied.dealId ?? updatedBooking.linkedDealId ?? null
+          };
+          await googleCalendarBookingStore.saveBooking(updatedBooking);
+          await googleCalendarBookingStore.ackPendingSpool(params.workspaceId, updatedBooking.id);
+          return updatedBooking;
         }
       }
       const modeInfo = await serverByosBroker.teamHubAdapter.getPersistenceMode(params.workspaceId);
@@ -49119,7 +49170,6 @@ ${bodyLines.join("\n")}`,
         module: "bookingLinks",
         recordId: saved.id,
         opType: existing ? "update" : "create",
-        baseRevision: existing ? 1 : 0,
         payload: saved,
         ownerUid: saved.hostUid
       });
@@ -49174,7 +49224,6 @@ ${bodyLines.join("\n")}`,
         module: "bookingLinks",
         recordId: saved.id,
         opType: "update",
-        baseRevision: 1,
         payload: saved,
         ownerUid: saved.hostUid
       });
@@ -49210,7 +49259,6 @@ ${bodyLines.join("\n")}`,
         module: "bookingLinks",
         recordId: saved.id,
         opType: "update",
-        baseRevision: 1,
         payload: saved,
         ownerUid: saved.hostUid
       });
@@ -49739,11 +49787,23 @@ ${bodyLines.join("\n")}`,
         bookingRecord.emailStatus = mailRes.emailStatus;
         bookingRecord.emailError = mailRes.emailError;
         await googleCalendarBookingStore.saveBooking(bookingRecord, idempotencyKey || void 0);
-        await googleCalendarBookingStore.upsertBookingLink({
+        const updatedLink = await googleCalendarBookingStore.upsertBookingLink({
           ...link,
           bookingsCount: (link.bookingsCount || 0) + 1,
           updatedAtIso: nowIso2
         });
+        if (syncHub) {
+          await commitAndBroadcastSyncOp({
+            workspaceId: link.workspaceId,
+            actorUid: link.hostUid,
+            actorName: link.hostName || "Host",
+            module: "bookingLinks",
+            recordId: updatedLink.id,
+            opType: "update",
+            payload: updatedLink,
+            ownerUid: updatedLink.hostUid
+          });
+        }
         const syncedBooking = await syncBookingToCustomerByos({
           workspaceId: link.workspaceId,
           booking: bookingRecord,
@@ -52352,6 +52412,7 @@ View details in Veylo CRM.`,
     }
     try {
       await teamHubService.hydrateWorkspace(workspaceId);
+      const existingCustomRole = parsed.data.id ? teamHubService.listCustomRoles(workspaceId, auth2.teamCaller).some((r) => r.id === parsed.data.id) : false;
       const role = teamHubService.createOrUpdateCustomRole(workspaceId, auth2.teamCaller, parsed.data);
       const persisted = await teamHubService.persistWorkspace(workspaceId);
       syncSseBroker?.disconnectWorkspaceNonAdmins(workspaceId, "permissions_changed");
@@ -52359,10 +52420,10 @@ View details in Veylo CRM.`,
         await commitAndBroadcastSyncOp({
           workspaceId,
           actorUid: auth2.caller.uid,
-          actorName: auth2.caller.name || auth2.caller.email || "Admin",
+          actorName: auth2.caller.displayName || auth2.caller.email || "Admin",
           module: "customRoles",
           recordId: role.id,
-          opType: "create",
+          opType: existingCustomRole ? "update" : "create",
           payload: role
         });
       }
@@ -52392,7 +52453,7 @@ View details in Veylo CRM.`,
         await commitAndBroadcastSyncOp({
           workspaceId,
           actorUid: auth2.caller.uid,
-          actorName: auth2.caller.name || auth2.caller.email || "Admin",
+          actorName: auth2.caller.displayName || auth2.caller.email || "Admin",
           module: "customRoles",
           recordId: roleId,
           opType: "delete",
@@ -52453,7 +52514,7 @@ View details in Veylo CRM.`,
         await commitAndBroadcastSyncOp({
           workspaceId,
           actorUid: auth2.caller.uid,
-          actorName: auth2.caller.name || auth2.caller.email || "Admin",
+          actorName: auth2.caller.displayName || auth2.caller.email || "Admin",
           module: "teamSettings",
           recordId: "team_settings",
           opType: "update",
@@ -52513,7 +52574,7 @@ View details in Veylo CRM.`,
           await commitAndBroadcastSyncOp({
             workspaceId,
             actorUid: auth2.caller.uid,
-            actorName: auth2.caller.name || auth2.caller.email || "User",
+            actorName: auth2.caller.displayName || auth2.caller.email || "User",
             module: "teamShares",
             recordId: share.id,
             opType: "create",
@@ -52555,42 +52616,43 @@ View details in Veylo CRM.`,
       );
       if (parsed.data.action !== "preview") {
         await teamHubService.persistWorkspace(workspaceId);
-        if (syncHub && out.share) {
+        if (syncHub && out.coordination) {
+          const shareCoord = out.coordination;
           await commitAndBroadcastSyncOp({
             workspaceId,
             actorUid: auth2.caller.uid,
-            actorName: auth2.caller.name || auth2.caller.email || "User",
+            actorName: auth2.caller.displayName || auth2.caller.email || "User",
             module: "teamShares",
-            recordId: out.share.id,
+            recordId: shareCoord.id,
             opType: "update",
-            payload: out.share
+            payload: shareCoord
           });
           if (parsed.data.action === "accept" || parsed.data.action === "revoke") {
             try {
               const moduleMap = { contact: "contacts", deal: "deals", company: "companies" };
-              const targetModule = moduleMap[out.share.entityType];
+              const targetModule = moduleMap[shareCoord.entityType];
               if (targetModule) {
-                const existing = await syncHub.getRecordByKey(workspaceId, targetModule, out.share.entityId);
+                const existing = await syncHub.getRecordByKey(workspaceId, targetModule, shareCoord.entityId);
                 if (existing && !existing.isDeleted && existing.data) {
                   const recData = { ...existing.data };
                   const prevShared = Array.isArray(recData.sharedWithUids) ? recData.sharedWithUids : [];
                   let nextShared = [...prevShared];
                   if (parsed.data.action === "accept") {
-                    if (!nextShared.includes(out.share.recipientUid)) {
-                      nextShared.push(out.share.recipientUid);
+                    if (!nextShared.includes(shareCoord.recipientUid)) {
+                      nextShared.push(shareCoord.recipientUid);
                     }
                   } else if (parsed.data.action === "revoke") {
-                    nextShared = nextShared.filter((u) => u !== out.share.recipientUid);
+                    nextShared = nextShared.filter((u) => u !== shareCoord.recipientUid);
                   }
                   recData.sharedWithUids = nextShared;
                   await commitAndBroadcastSyncOp({
                     workspaceId,
                     actorUid: auth2.caller.uid,
-                    actorName: auth2.caller.name || auth2.caller.email || "User",
+                    actorName: auth2.caller.displayName || auth2.caller.email || "User",
                     module: targetModule,
-                    recordId: out.share.entityId,
+                    recordId: shareCoord.entityId,
                     opType: "update",
-                    baseRevision: existing.revision,
+                    baseRevision: existing.currentRevision,
                     payload: recData
                   });
                 }
@@ -52651,29 +52713,29 @@ View details in Veylo CRM.`,
         await commitAndBroadcastSyncOp({
           workspaceId,
           actorUid: auth2.caller.uid,
-          actorName: auth2.caller.name || auth2.caller.email || "Admin",
+          actorName: auth2.caller.displayName || auth2.caller.email || "Admin",
           module: "teamAssignments",
           recordId: assignment.id,
           opType: "create",
           payload: assignment
         });
-        if (assignment.assigneeUid) {
+        if (assignment.assignedToUid) {
           try {
             const existing = await syncHub.getRecordByKey(workspaceId, "contacts", assignment.leadId);
             if (existing && !existing.isDeleted && existing.data) {
               const recData = {
                 ...existing.data,
-                assigneeUid: assignment.assigneeUid,
-                assignedAt: assignment.assignedAt
+                assigneeUid: assignment.assignedToUid,
+                assignedAt: assignment.updatedAt
               };
               await commitAndBroadcastSyncOp({
                 workspaceId,
                 actorUid: auth2.caller.uid,
-                actorName: auth2.caller.name || auth2.caller.email || "Admin",
+                actorName: auth2.caller.displayName || auth2.caller.email || "Admin",
                 module: "contacts",
                 recordId: assignment.leadId,
                 opType: "update",
-                baseRevision: existing.revision,
+                baseRevision: existing.currentRevision,
                 payload: recData
               });
             }
@@ -52708,14 +52770,15 @@ View details in Veylo CRM.`,
       const out = teamHubService.setRoundRobinEnabled(workspaceId, auth2.teamCaller, parsed.data.roundRobinEnabled);
       const persisted = await teamHubService.persistWorkspace(workspaceId);
       if (syncHub) {
+        const mergedTeamSettings = teamHubService.getTeamSettings(workspaceId, auth2.teamCaller);
         await commitAndBroadcastSyncOp({
           workspaceId,
           actorUid: auth2.caller.uid,
-          actorName: auth2.caller.name || auth2.caller.email || "Admin",
+          actorName: auth2.caller.displayName || auth2.caller.email || "Admin",
           module: "teamSettings",
           recordId: "team_settings",
           opType: "update",
-          payload: { roundRobinEnabled: parsed.data.roundRobinEnabled }
+          payload: mergedTeamSettings
         });
       }
       res.json({ ok: true, ...out, persistenceMode: persisted.mode });
@@ -52769,7 +52832,7 @@ View details in Veylo CRM.`,
         await commitAndBroadcastSyncOp({
           workspaceId,
           actorUid: auth2.caller.uid,
-          actorName: auth2.caller.name || auth2.caller.email || "User",
+          actorName: auth2.caller.displayName || auth2.caller.email || "User",
           module: "teamTransfers",
           recordId: transfer.id,
           opType: "create",
@@ -52826,7 +52889,7 @@ View details in Veylo CRM.`,
         await commitAndBroadcastSyncOp({
           workspaceId,
           actorUid: auth2.caller.uid,
-          actorName: auth2.caller.name || auth2.caller.email || "User",
+          actorName: auth2.caller.displayName || auth2.caller.email || "User",
           module: "teamTransfers",
           recordId: transfer.id,
           opType: "update",
@@ -52847,11 +52910,11 @@ View details in Veylo CRM.`,
                 await commitAndBroadcastSyncOp({
                   workspaceId,
                   actorUid: auth2.caller.uid,
-                  actorName: auth2.caller.name || auth2.caller.email || "User",
+                  actorName: auth2.caller.displayName || auth2.caller.email || "User",
                   module: targetModule,
                   recordId: transfer.entityId,
                   opType: "update",
-                  baseRevision: existing.revision,
+                  baseRevision: existing.currentRevision,
                   payload: recData
                 });
               }
@@ -52882,7 +52945,7 @@ View details in Veylo CRM.`,
         await commitAndBroadcastSyncOp({
           workspaceId,
           actorUid: auth2.caller.uid,
-          actorName: auth2.caller.name || auth2.caller.email || "User",
+          actorName: auth2.caller.displayName || auth2.caller.email || "User",
           module: "teamTransfers",
           recordId: transfer.id,
           opType: "update",
@@ -52983,11 +53046,12 @@ View details in Veylo CRM.`,
         await commitAndBroadcastSyncOp({
           workspaceId,
           actorUid: auth2.caller.uid,
-          actorName: auth2.caller.name || auth2.caller.email || "User",
+          actorName: auth2.caller.displayName || auth2.caller.email || "User",
           module: "teamAttestations",
           recordId: `attest_${attestation.uid}_${Date.now()}`,
           opType: "create",
-          payload: attestation
+          payload: attestation,
+          ownerUid: attestation.uid
         });
       }
       res.json({ ok: true, attestation, persistenceMode: persisted.mode });
@@ -53864,39 +53928,43 @@ View details in Veylo CRM.`,
         };
         if (postgresSyncHub) {
           try {
-            const opId = rawUploadOpId || `op_file_${fileRecord.driveFileId}_${Date.now()}`;
-            await postgresSyncHub.commitOperation({
+            const existingLinkRec = await postgresSyncHub.getRecordByKey(
               workspaceId,
-              operationId: opId,
-              actorUid: auth2.caller.uid,
-              actorName: uploaderName,
-              module: "fileLinks",
-              recordId: fileRecord.driveFileId,
-              opType: "create",
-              baseRevision: 0,
-              payload: fileLink
-            });
-            syncSseBroker?.publishOperation(
-              {
-                operationId: opId,
+              "fileLinks",
+              fileRecord.driveFileId
+            );
+            if (!(fileRecord.deduplicated && existingLinkRec && !existingLinkRec.isDeleted)) {
+              const opId = rawUploadOpId || `op_file_${fileRecord.driveFileId}_${Date.now()}`;
+              const commitRes = await postgresSyncHub.commitOperation({
                 workspaceId,
-                sequenceNumber: 0,
+                operationId: opId,
                 actorUid: auth2.caller.uid,
                 actorName: uploaderName,
                 module: "fileLinks",
                 recordId: fileRecord.driveFileId,
-                opType: "create",
-                baseRevision: 0,
-                resultingRevision: 1,
-                payload: fileLink,
-                changedFields: Object.keys(fileLink),
-                createdAt: (/* @__PURE__ */ new Date()).toISOString(),
-                schemaVersion: 1
-              },
-              "all"
-            );
+                opType: existingLinkRec ? "update" : "create",
+                baseRevision: existingLinkRec?.currentRevision ?? 0,
+                payload: fileLink
+              });
+              if (commitRes.status === "conflict") {
+                res.status(409).json({
+                  code: "ATTACHMENT_SYNC_CONFLICT",
+                  error: "Attachment metadata conflict while persisting sync obligation."
+                });
+                return;
+              }
+              if (commitRes.status === "accepted") {
+                syncSseBroker?.publishOperation(commitRes.operation, "all");
+              }
+            }
           } catch (syncErr) {
-            console.warn("[byos] Failed to persist fileLink sync operation:", syncErr);
+            console.error("[byos] Failed to persist fileLink sync operation:", syncErr);
+            res.status(502).json({
+              code: "ATTACHMENT_SYNC_OBLIGATION_FAILED",
+              error: "File uploaded to Drive, but PostgreSQL sync metadata could not be committed. Retry upload to reconcile.",
+              file: fileRecord
+            });
+            return;
           }
         }
         res.status(201).json({
@@ -54094,6 +54162,7 @@ View details in Veylo CRM.`,
         });
         return;
       }
+      const nextOwnerId = body.ownerId !== void 0 ? String(body.ownerId).trim() : void 0;
       if (postgresSyncHub) {
         const existingRec = await postgresSyncHub.getRecordByKey(workspaceId, "fileLinks", driveFileId);
         const prevData = existingRec?.data || {};
@@ -54105,18 +54174,21 @@ View details in Veylo CRM.`,
           sizeBytes: file.sizeBytes,
           provider: "google-drive",
           externalId: driveFileId,
+          driveFileId,
+          byosStage: 2,
+          sourceCategory: file.sourceCategory || "attachment",
           relativePath: `${file.subfolderKind}/${file.originalFilename}`,
           uploadedAt: typeof file.createdAt === "string" ? file.createdAt : file.createdAt.toISOString(),
-          uploadedByUid: file.ownerUid,
+          uploadedByUid: prevData.uploadedByUid || file.ownerUid,
           uploadedByName: prevData.uploadedByName || auth2.caller.displayName || auth2.caller.email,
-          ownerId: body.ownerId !== void 0 ? String(body.ownerId).trim() : prevData.ownerId || file.ownerUid,
+          ownerId: nextOwnerId || prevData.ownerId || file.ownerUid,
           ownerName: body.ownerName !== void 0 ? String(body.ownerName).trim() : prevData.ownerName,
           linkedEntityType: body.linkedEntityType ? normalizeLinkedEntityType(String(body.linkedEntityType)) : prevData.linkedEntityType || "workspace",
           linkedEntityId: body.linkedEntityId !== void 0 ? String(body.linkedEntityId).trim() || void 0 : prevData.linkedEntityId,
           linkedEntityName: body.linkedEntityName !== void 0 ? String(body.linkedEntityName).trim() || void 0 : prevData.linkedEntityName
         };
         const opId = `op_relink_${driveFileId}_${Date.now()}`;
-        await postgresSyncHub.commitOperation({
+        const commitRes = await postgresSyncHub.commitOperation({
           workspaceId,
           operationId: opId,
           actorUid: auth2.caller.uid,
@@ -54127,8 +54199,32 @@ View details in Veylo CRM.`,
           baseRevision: existingRec?.currentRevision || 0,
           payload: updatedData
         });
+        if (commitRes.status === "conflict") {
+          res.status(409).json({
+            code: "ATTACHMENT_SYNC_CONFLICT",
+            error: "Attachment metadata conflict while updating link."
+          });
+          return;
+        }
+        if (hasOwnerChange && nextOwnerId) {
+          await workspaceDriveRepository.updateDriveFileMetadata({
+            workspaceId,
+            driveFileId,
+            ownerUid: nextOwnerId
+          });
+        }
+        if (commitRes.status === "accepted") {
+          syncSseBroker?.publishOperation(commitRes.operation, "all");
+        }
         res.json({ ok: true, fileLink: updatedData, manifestVersionToken: null });
         return;
+      }
+      if (hasOwnerChange && nextOwnerId) {
+        await workspaceDriveRepository.updateDriveFileMetadata({
+          workspaceId,
+          driveFileId,
+          ownerUid: nextOwnerId
+        });
       }
       res.json({ ok: true, manifestVersionToken: null });
     } catch (err) {
@@ -54169,7 +54265,7 @@ View details in Veylo CRM.`,
         try {
           const opId = `op_delfile_${driveFileId}_${Date.now()}`;
           const existingRec = await postgresSyncHub.getRecordByKey(workspaceId, "fileLinks", driveFileId);
-          await postgresSyncHub.commitOperation({
+          const commitRes = await postgresSyncHub.commitOperation({
             workspaceId,
             operationId: opId,
             actorUid: auth2.caller.uid,
@@ -54180,7 +54276,11 @@ View details in Veylo CRM.`,
             baseRevision: existingRec?.currentRevision || 0,
             payload: { id: driveFileId, deletedAt: (/* @__PURE__ */ new Date()).toISOString() }
           });
-        } catch {
+          if (commitRes.status === "accepted") {
+            syncSseBroker?.publishOperation(commitRes.operation, "all");
+          }
+        } catch (syncErr) {
+          console.warn("[byos] Failed to persist fileLink delete sync operation:", syncErr);
         }
       }
       res.status(200).json({ ok: true, ...result, manifestVersionToken: null });

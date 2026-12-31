@@ -11166,6 +11166,8 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
           const statusData = (await statusResp.json()) as {
             connected?: boolean;
             activeProvider?: StorageProviderId | null;
+            byosStage?: 1 | 2;
+            driveProvisioning?: unknown;
           };
           if (cancelled) return;
           const brokerConnected = Boolean(statusData.connected);
@@ -14574,6 +14576,8 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       if (!target) return;
       const remoteRes = await relinkCrmAttachmentRemote({
         attachmentId: params.attachmentId,
+        driveFileId: target.driveFileId || target.externalId,
+        byosStage: target.byosStage,
         workspaceId: workspaceKey,
         linkedEntityType: params.linkedEntityType,
         linkedEntityId: params.linkedEntityId,
@@ -15001,6 +15005,8 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
 
         const remoteRes = await relinkCrmAttachmentRemote({
           attachmentId: id,
+          driveFileId: target.driveFileId || target.externalId,
+          byosStage: target.byosStage,
           workspaceId: workspaceKey,
           ownerId: nextOwnerUid,
           ownerName: resolvedOwnerName,

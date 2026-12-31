@@ -400,7 +400,7 @@ export async function uploadCrmAttachment(params: {
   ) {
     const stage: 1 | 2 =
       (params as { byosStage?: 1 | 2 }).byosStage ??
-      (await resolveWorkspaceByosStage(canonicalWsId));
+      (await resolveWorkspaceByosStage(canonicalWsId || undefined));
 
     const uploadHeaders: Record<string, string> = {
       ...authHeaders,
@@ -769,6 +769,8 @@ export async function fetchCrmFileBlob(
 
 export async function relinkCrmAttachmentRemote(params: {
   attachmentId: string;
+  driveFileId?: string;
+  byosStage?: 1 | 2;
   workspaceId?: string;
   linkedEntityType?: CrmFileLinkedEntityType;
   linkedEntityId?: string;
@@ -787,12 +789,13 @@ export async function relinkCrmAttachmentRemote(params: {
     return { manifestVersionToken: null };
   }
   const stage =
-    (params as { byosStage?: 1 | 2 }).byosStage ??
+    params.byosStage ??
     (await resolveWorkspaceByosStage(canonicalWsId));
 
+  const targetStage2Id = params.driveFileId || params.attachmentId;
   const relinkUrl =
     stage === 2
-      ? `/api/byos/${encodeURIComponent(canonicalWsId)}/drive/files/${encodeURIComponent(params.attachmentId)}`
+      ? `/api/byos/${encodeURIComponent(canonicalWsId)}/drive/files/${encodeURIComponent(targetStage2Id)}`
       : `/api/workspaces/${encodeURIComponent(canonicalWsId)}/byos/files/${encodeURIComponent(params.attachmentId)}`;
 
   const resp = await fetch(relinkUrl, {

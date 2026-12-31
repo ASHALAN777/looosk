@@ -1560,7 +1560,10 @@ export function createServerByosBroker(options: ServerByosBrokerOptions) {
       if (stage2Repo) {
         try {
           const stage2Conn = await stage2Repo.getConnection(workspaceId);
-          if (stage2Conn?.status === 'active') {
+          if (
+            stage2Conn?.connectionStatus === 'ready' ||
+            stage2Conn?.connectionStatus === 'connected'
+          ) {
             return {
               saved: true,
               mode: 'cloud_byos_server_brokered',
