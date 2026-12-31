@@ -179,7 +179,7 @@ service cloud.firestore {
     // Minimal SaaS Workspace Metadata Validator (zero CRM records or business configs in Firestore)
     function isValidWorkspace(data) {
       return data.keys().hasAll(['ownerId', 'ownerEmail', 'ownerName', 'name', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['ownerId', 'ownerUid', 'ownerEmail', 'ownerName', 'name', 'companyId', 'storageProvider', 'suspended', 'plan', 'licenseStatus', 'baseSeats', 'extraSeats', 'licenseExpiresAt', 'licenseGraceEndsAt', 'activeEntitlementId', 'activatedAt', 'lastPaymentId', 'dodoSubscriptionId', 'activatedLicenseKey', 'activeMigrationJobId', 'migrationLockExpiresAt', 'aiFreeStarterRemaining', 'aiFreeStarterTotalGranted', 'aiFreeStarterGranted', 'aiFreeStarterGrantedAt', 'aiWalletMigrationStatus', 'aiEnabled', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'ownerUid', 'ownerEmail', 'ownerName', 'name', 'companyId', 'storageProvider', 'suspended', 'plan', 'licenseStatus', 'baseSeats', 'extraSeats', 'licenseExpiresAt', 'licenseGraceEndsAt', 'activeEntitlementId', 'activatedAt', 'lastPaymentId', 'dodoSubscriptionId', 'activatedLicenseKey', 'activeMigrationJobId', 'migrationLockExpiresAt', 'aiFreeStarterRemaining', 'aiFreeStarterTotalGranted', 'aiFreeStarterGranted', 'aiFreeStarterGrantedAt', 'aiWalletMigrationStatus', 'aiEnabled', 'workspaceId', 'rootFolderId', 'workspaceFolderId', 'membersFolderId', 'sharedFolderId', 'driveConnectionStatus', 'driveAccountEmail', 'driveIdentityUpdatedAt', 'createdAt', 'updatedAt'])
         && isValidId(data.ownerId)
         && (!('ownerUid' in data) || isValidId(data.ownerUid))
         && data.ownerEmail is string && data.ownerEmail.size() >= 3 && data.ownerEmail.size() <= 200
@@ -207,6 +207,14 @@ service cloud.firestore {
         && (!('aiFreeStarterGrantedAt' in data) || data.aiFreeStarterGrantedAt == null || data.aiFreeStarterGrantedAt is timestamp)
         && (!('aiWalletMigrationStatus' in data) || data.aiWalletMigrationStatus in ['unmigrated', 'in_progress', 'completed', 'quarantined'])
         && (!('aiEnabled' in data) || data.aiEnabled is bool)
+        && (!('workspaceId' in data) || isValidId(data.workspaceId))
+        && (!('rootFolderId' in data) || data.rootFolderId == null || (data.rootFolderId is string && data.rootFolderId.size() <= 256))
+        && (!('workspaceFolderId' in data) || data.workspaceFolderId == null || (data.workspaceFolderId is string && data.workspaceFolderId.size() <= 256))
+        && (!('membersFolderId' in data) || data.membersFolderId == null || (data.membersFolderId is string && data.membersFolderId.size() <= 256))
+        && (!('sharedFolderId' in data) || data.sharedFolderId == null || (data.sharedFolderId is string && data.sharedFolderId.size() <= 256))
+        && (!('driveConnectionStatus' in data) || data.driveConnectionStatus in ['disconnected', 'provisioning', 'connected', 'ready', 'provisioning_failed', 'needs_reconnect'])
+        && (!('driveAccountEmail' in data) || data.driveAccountEmail == null || (data.driveAccountEmail is string && data.driveAccountEmail.size() <= 200))
+        && (!('driveIdentityUpdatedAt' in data) || data.driveIdentityUpdatedAt == null || (data.driveIdentityUpdatedAt is string && data.driveIdentityUpdatedAt.size() <= 64))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp
         && data.updatedAt == request.time;
@@ -240,7 +248,15 @@ service cloud.firestore {
         && !('aiFreeStarterGranted' in changed)
         && !('aiFreeStarterGrantedAt' in changed)
         && !('aiWalletMigrationStatus' in changed)
-        && !('aiEnabled' in changed);
+        && !('aiEnabled' in changed)
+        && !('workspaceId' in changed)
+        && !('rootFolderId' in changed)
+        && !('workspaceFolderId' in changed)
+        && !('membersFolderId' in changed)
+        && !('sharedFolderId' in changed)
+        && !('driveConnectionStatus' in changed)
+        && !('driveAccountEmail' in changed)
+        && !('driveIdentityUpdatedAt' in changed);
     }
 
     function isValidStaffInvite(data) {
@@ -336,7 +352,7 @@ service cloud.firestore {
 
     function isValidUserProfile(data) {
       return data.keys().hasAll(['uid', 'email', 'displayName', 'providerId', 'emailVerified', 'defaultWorkspaceId', 'createdAt', 'updatedAt', 'lastLoginAt'])
-        && data.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'providerId', 'emailVerified', 'defaultWorkspaceId', 'createdAt', 'updatedAt', 'lastLoginAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'providerId', 'emailVerified', 'defaultWorkspaceId', 'workspaceId', 'driveFolderId', 'driveFolderUpdatedAt', 'createdAt', 'updatedAt', 'lastLoginAt'])
         && isValidId(data.uid)
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
@@ -344,6 +360,9 @@ service cloud.firestore {
         && data.providerId is string && data.providerId.size() >= 1 && data.providerId.size() <= 64
         && data.emailVerified is bool
         && isValidId(data.defaultWorkspaceId)
+        && (!('workspaceId' in data) || isValidId(data.workspaceId))
+        && (!('driveFolderId' in data) || data.driveFolderId == null || (data.driveFolderId is string && data.driveFolderId.size() <= 256))
+        && (!('driveFolderUpdatedAt' in data) || data.driveFolderUpdatedAt == null || (data.driveFolderUpdatedAt is string && data.driveFolderUpdatedAt.size() <= 64))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp
         && data.updatedAt == request.time
@@ -581,13 +600,19 @@ service cloud.firestore {
         && isValidUserProfile(incoming())
         && incoming().uid == request.auth.uid
         && incoming().createdAt == request.time
-        && (!incoming().emailVerified || isVerified());
+        && (!incoming().emailVerified || isVerified())
+        && !('workspaceId' in incoming())
+        && !('driveFolderId' in incoming())
+        && !('driveFolderUpdatedAt' in incoming());
       allow update: if isSignedIn()
         && isValidId(userId)
         && resource != null
         && isValidUserProfile(incoming())
         && incoming().uid == existing().uid
         && incoming().createdAt == existing().createdAt
+        && !('workspaceId' in incoming().diff(existing()).affectedKeys())
+        && !('driveFolderId' in incoming().diff(existing()).affectedKeys())
+        && !('driveFolderUpdatedAt' in incoming().diff(existing()).affectedKeys())
         && (
           isMasterAdmin() ||
           (
@@ -641,6 +666,14 @@ service cloud.firestore {
           && !('aiFreeStarterGrantedAt' in incoming())
           && !('aiWalletMigrationStatus' in incoming())
           && !('aiEnabled' in incoming())
+          && !('workspaceId' in incoming())
+          && !('rootFolderId' in incoming())
+          && !('workspaceFolderId' in incoming())
+          && !('membersFolderId' in incoming())
+          && !('sharedFolderId' in incoming())
+          && !('driveConnectionStatus' in incoming())
+          && !('driveAccountEmail' in incoming())
+          && !('driveIdentityUpdatedAt' in incoming())
         )
       );
       allow update: if isValidWorkspaceUpdate(incoming(), existing()) && (
@@ -1018,6 +1051,12 @@ service cloud.firestore {
       allow read, write: if false;
     }
     match /scheduler_sync_spool/{spoolId} {
+      allow read, write: if false;
+    }
+
+    // Server-only canonical Google Drive file metadata registry keyed strictly by driveFileId.
+    // All file access is mediated by the authenticated Express backend; zero direct client reads/writes.
+    match /workspace_drive_files/{driveFileId} {
       allow read, write: if false;
     }
 

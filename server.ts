@@ -258,6 +258,11 @@ import {
 } from './src/lib/serverByosBroker.ts';
 import type { DriveProvisioningCheckpoint } from './src/lib/driveFolderRegistry.ts';
 import {
+  createFirebaseAdminDriveIdentityRegistry,
+  DriveIdentityError,
+  type DriveIdentityRegistry,
+} from './src/lib/driveIdentityRegistry.ts';
+import {
   WorkspaceDriveRepository,
   type WorkspaceDriveSubfolderKind,
 } from './src/lib/workspaceDriveRepository.ts';
@@ -515,6 +520,7 @@ export interface CreateAppOptions {
     adminUid: string;
   }) => Promise<{ rootFolderId: string; adminFolderId: string }>;
   workspaceDriveProvisioner?: ReturnType<typeof createWorkspaceDriveProvisioner>;
+  driveIdentityRegistry?: DriveIdentityRegistry;
   oauthPendingStateStore?: OAuthPendingStateStore;
 }
 
@@ -2550,6 +2556,9 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     ? createWorkspaceDistributedLockRunner({ lockBackend: driveRedisLockBackend })
     : undefined;
 
+  const driveIdentityRegistry: DriveIdentityRegistry =
+    options.driveIdentityRegistry ?? createFirebaseAdminDriveIdentityRegistry();
+
   const workspaceDriveProvisioner =
     options.workspaceDriveProvisioner ??
     (workspaceDriveRepository
@@ -2560,6 +2569,16 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           withPgAdvisoryLock: postgresExecutor
             ? (lockKey, fn) => postgresExecutor.withAdvisoryLock(lockKey, fn)
             : undefined,
+          identityRegistry: driveIdentityRegistry,
+          getLegacyRootFolderId: async (wsId) => {
+            const rec = await serverByosBroker.getFolderRegistry().getRecord(wsId).catch(() => null);
+            return rec
+              ? {
+                  rootFolderId: rec.rootFolderId ?? null,
+                  driveAccountEmail: rec.driveAccountEmail ?? null,
+                }
+              : null;
+          },
         })
       : null);
   const ensureWorkspaceDriveProvisionerReady = async () => {
@@ -2745,6 +2764,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           },
           nowMs: options.syncClock,
           redisLock: archiveRedisLock,
+          identityRegistry: driveIdentityRegistry,
         })
       : null;
 
@@ -7705,6 +7725,8 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
             googleAccountId: accountEmail,
             encryptedRefreshTokenReference: actualTokenRef,
             accessToken: tokenData.access_token,
+            legacyRootFolderId: existingLegacyRecord?.rootFolderId ?? null,
+            legacyDriveAccountEmail: existingLegacyRecord?.driveAccountEmail ?? null,
           });
           const pendingResult = await stage2Provisioner.provisionPendingMembersAfterConnect({
             workspaceId: pending.workspaceId,
@@ -14659,8 +14681,55 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           rootFolderId || undefined
         );
       }
+      if (rootFolderId && workspaceDriveRepository) {
+        const pgConn = await workspaceDriveRepository.getConnection(workspaceId);
+        if (pgConn?.rootFolderId && pgConn.rootFolderId !== rootFolderId) {
+          res.status(409).json({
+            code: 'ROOT_FOLDER_ALREADY_BOUND',
+            error:
+              'A different canonical Google Drive root folder is already bound in PostgreSQL. Refusing to overwrite canonical mapping.',
+          });
+          return;
+        }
+        if (!pgConn?.rootFolderId) {
+          await workspaceDriveRepository.upsertConnection({
+            workspaceId,
+            googleAccountId: pgConn?.googleAccountId ?? updated?.driveAccountEmail ?? null,
+            rootFolderId,
+            workspaceRootFolderId: pgConn?.workspaceRootFolderId ?? null,
+            membersFolderId: pgConn?.membersFolderId ?? null,
+            connectionStatus: pgConn?.connectionStatus ?? 'provisioning',
+            encryptedRefreshTokenReference: pgConn?.encryptedRefreshTokenReference ?? null,
+            connectedByUserId: pgConn?.connectedByUserId ?? auth.caller.uid,
+            lastError: null,
+            connectedAt: pgConn?.connectedAt ?? new Date(),
+          });
+        }
+      }
+      if (rootFolderId) {
+        await driveIdentityRegistry
+          .recordWorkspaceDriveIdentity({
+            workspaceId,
+            rootFolderId,
+            workspaceFolderId: workspaceFolderId || undefined,
+            driveAccountEmail: updated?.driveAccountEmail ?? undefined,
+          })
+          .catch((err) => {
+            if (err instanceof DriveIdentityError && err.code === 'DRIVE_IDENTITY_ROOT_ALREADY_BOUND') {
+              throw err;
+            }
+            if (err instanceof DriveIdentityError && err.code === 'DRIVE_IDENTITY_UNAVAILABLE') {
+              return;
+            }
+            throw err;
+          });
+      }
       res.json({ ok: true, registry: updated });
     } catch (err) {
+      if (err instanceof DriveIdentityError) {
+        res.status(err.status).json({ code: err.code, error: err.message });
+        return;
+      }
       if (err instanceof ByosBrokerError || err instanceof DriveFolderRepairError) {
         res.status(err.status).json({ code: err.code, error: err.message });
         return;
@@ -14942,12 +15011,18 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
     }
     try {
       const tokenCtx = await serverByosBroker.getValidGoogleAccessToken(workspaceId);
+      const legacyRecord = await serverByosBroker
+        .getFolderRegistry()
+        .getRecord(workspaceId)
+        .catch(() => null);
       const provisioned = await stage2Provisioner.provisionWorkspaceRootAndAdmin({
         workspaceId,
         adminUid: auth.caller.uid,
         googleAccountId: tokenCtx.email,
         encryptedRefreshTokenReference: tokenCtx.tokenRef,
         accessToken: tokenCtx.accessToken,
+        legacyRootFolderId: legacyRecord?.rootFolderId ?? null,
+        legacyDriveAccountEmail: legacyRecord?.driveAccountEmail ?? null,
       });
       const pendingMembers = await stage2Provisioner.provisionPendingMembersAfterConnect({
         workspaceId,
@@ -15344,7 +15419,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       res.setHeader('Content-Disposition', formatContentDisposition(out.file.originalFilename, forceDownload));
       res.status(200).send(buf);
     } catch (err) {
-      if (err instanceof WorkspaceDriveAccessError || err instanceof ByosBrokerError) {
+      if (err instanceof DriveIdentityError || err instanceof WorkspaceDriveAccessError || err instanceof ByosBrokerError) {
         res.status(err.status).json({ code: err.code, error: err.message });
         return;
       }
@@ -15445,6 +15520,23 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           return;
         }
         if (hasOwnerChange && nextOwnerId) {
+          await driveIdentityRegistry.registerCanonicalDriveFile({
+            driveFileId,
+            workspaceId,
+            ownerUid: nextOwnerId,
+            parentFolderId: file.parentFolderId,
+            subfolderKind: file.subfolderKind,
+            sourceCategory: file.sourceCategory || file.subfolderKind,
+            contentType: file.contentType,
+            sizeBytes: file.sizeBytes,
+            sha256Checksum: file.sha256Checksum ?? null,
+            version: file.revision ?? 1,
+            revision: file.revision ?? 1,
+            originalFilename: file.originalFilename,
+            isShared: Boolean(file.isShared),
+            syncStatus: 'synced',
+            status: 'active',
+          });
           await workspaceDriveRepository.updateDriveFileMetadata({
             workspaceId,
             driveFileId,
@@ -15460,6 +15552,23 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       }
 
       if (hasOwnerChange && nextOwnerId) {
+        await driveIdentityRegistry.registerCanonicalDriveFile({
+          driveFileId,
+          workspaceId,
+          ownerUid: nextOwnerId,
+          parentFolderId: file.parentFolderId,
+          subfolderKind: file.subfolderKind,
+          sourceCategory: file.sourceCategory || file.subfolderKind,
+          contentType: file.contentType,
+          sizeBytes: file.sizeBytes,
+          sha256Checksum: file.sha256Checksum ?? null,
+          version: file.revision ?? 1,
+          revision: file.revision ?? 1,
+          originalFilename: file.originalFilename,
+          isShared: Boolean(file.isShared),
+          syncStatus: 'synced',
+          status: 'active',
+        });
         await workspaceDriveRepository.updateDriveFileMetadata({
           workspaceId,
           driveFileId,
@@ -15469,6 +15578,10 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
       res.json({ ok: true, manifestVersionToken: null });
     } catch (err) {
+      if (err instanceof DriveIdentityError || err instanceof WorkspaceDriveAccessError || err instanceof ByosBrokerError) {
+        res.status(err.status).json({ code: err.code, error: err.message });
+        return;
+      }
       res.status(500).json({ error: redactSecretsForLog(err instanceof Error ? err.message : 'Unable to update file link.') });
     }
   });
@@ -15532,7 +15645,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
       res.status(200).json({ ok: true, ...result, manifestVersionToken: null });
     } catch (err) {
-      if (err instanceof WorkspaceDriveAccessError || err instanceof ByosBrokerError) {
+      if (err instanceof DriveIdentityError || err instanceof WorkspaceDriveAccessError || err instanceof ByosBrokerError) {
         res.status(err.status).json({ code: err.code, error: err.message });
         return;
       }

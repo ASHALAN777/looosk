@@ -504,11 +504,11 @@ describe('Stage 2 — Workspace-Rooted Google Drive Folder Architecture (Postgre
       fetchImpl: drive.fetchImpl,
     });
 
-    drive.injectDuplicateNameFolder('Veylo', 'root', {
+    drive.injectDuplicateNameFolder('Veylo CRM', 'root', {
       veyloScope: 'veylo_global_root',
       veyloNodeKey: 'veylo_root',
     });
-    drive.injectDuplicateNameFolder('Veylo', 'root', {
+    drive.injectDuplicateNameFolder('Veylo CRM', 'root', {
       veyloScope: 'veylo_global_root',
       veyloNodeKey: 'veylo_root',
     });

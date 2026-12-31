@@ -1,8 +1,13 @@
 import crypto from 'node:crypto';
 import {
+  CANONICAL_ROOT_FOLDER_NAME,
   DRIVE_FOLDER_MIME,
   DriveFolderRepairError,
 } from './driveFolderRegistry.ts';
+import {
+  DriveIdentityError,
+  type DriveIdentityRegistry,
+} from './driveIdentityRegistry.ts';
 import {
   type WorkspaceDriveConnectionRecord,
   type WorkspaceDriveFileRecord,
@@ -13,7 +18,7 @@ import {
   type WorkspaceSharedDriveFoldersRecord,
 } from './workspaceDriveRepository.ts';
 
-export const WORKSPACE_ROOT_PARENT_NAME = 'Veylo';
+export const WORKSPACE_ROOT_PARENT_NAME = CANONICAL_ROOT_FOLDER_NAME;
 export const MEMBERS_CONTAINER_NAME = 'Members';
 export const WORKSPACE_SHARED_CONTAINER_NAME = 'WorkspaceShared';
 
@@ -78,6 +83,20 @@ export interface WorkspaceDriveProvisionerOptions {
     key: string,
     fn: () => Promise<T>
   ) => Promise<{ acquired: boolean; result?: T }>;
+  /**
+   * Optional lookup for a pre-Stage-2 canonical root folder ID persisted in the legacy registry.
+   * When PostgreSQL has no root_folder_id yet, Stage 2 verifies and adopts this exact Drive ID
+   * instead of creating a parallel root folder.
+   */
+  getLegacyRootFolderId?: (
+    workspaceId: string
+  ) => Promise<{ rootFolderId: string | null; driveAccountEmail?: string | null } | null>;
+  /**
+   * Optional Firestore-authoritative Drive identity registry.
+   * When attached, Firestore is the source of truth for workspaces/{workspaceId},
+   * users/{firebaseUid}, and workspace_drive_files/{driveFileId}.
+   */
+  identityRegistry?: DriveIdentityRegistry;
 }
 
 function escapeDriveQueryValue(val: string): string {
@@ -331,6 +350,52 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
     return matches[0];
   };
 
+  const listFoldersByExactName = async (params: {
+    accessToken: string;
+    name: string;
+    parentId?: string | null;
+  }): Promise<DriveApiFileNode[]> => {
+    const clauses: string[] = [
+      `mimeType = '${DRIVE_FOLDER_MIME}'`,
+      `name = '${escapeDriveQueryValue(params.name)}'`,
+      'trashed = false',
+    ];
+    if (params.parentId) {
+      clauses.push(`'${escapeDriveQueryValue(params.parentId)}' in parents`);
+    }
+    const q = encodeURIComponent(clauses.join(' and '));
+    const fields = encodeURIComponent('files(id,name,mimeType,trashed,parents,appProperties)');
+    const resp = await fetchImpl(
+      `https://www.googleapis.com/drive/v3/files?q=${q}&pageSize=20&fields=${fields}`,
+      {
+        headers: { Authorization: `Bearer ${params.accessToken}` },
+      }
+    );
+    if (resp.status === 401) {
+      throw new WorkspaceDriveAccessError(
+        401,
+        'DRIVE_RECONNECT_REQUIRED',
+        'Google Drive authorization expired or was revoked. Please reconnect Google Drive.'
+      );
+    }
+    if (!resp.ok) {
+      throw new WorkspaceDriveAccessError(
+        502,
+        'DRIVE_API_ERROR',
+        `Google Drive folder reconciliation lookup failed (${resp.status}).`
+      );
+    }
+    const data = (await resp.json().catch(() => ({}))) as { files?: DriveApiFileNode[] };
+    return (data.files || []).filter((f) => {
+      if (!f || !f.id || f.trashed || f.mimeType !== DRIVE_FOLDER_MIME) return false;
+      if (f.name !== params.name) return false;
+      if (params.parentId && Array.isArray(f.parents) && !f.parents.includes(params.parentId)) {
+        return false;
+      }
+      return true;
+    });
+  };
+
   const createDriveFolder = async (params: {
     accessToken: string;
     name: string;
@@ -389,8 +454,12 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
     expectedParentId?: string | null;
     appProps: Record<string, string>;
     nodeLabel: string;
+    /** Allow adopting a verified pre-Stage-2 canonical root folder created before Stage 2 appProperties existed. */
+    allowLegacyMissingAppProps?: boolean;
+    /** Fail closed if one or more unmapped folders with the exact same name already exist (never create a duplicate root). */
+    failIfUnmappedNameExists?: boolean;
   }): Promise<{ id: string; recovered: boolean; created: boolean }> => {
-    // 1. Always prefer canonical Google Drive file ID stored in PostgreSQL.
+    // 1. Always prefer canonical Google Drive file ID stored in PostgreSQL (or verified legacy registry).
     if (params.storedFolderId) {
       const existing = await driveGetNodeById(params.accessToken, params.storedFolderId);
       if (!existing || existing.trashed || existing.mimeType !== DRIVE_FOLDER_MIME) {
@@ -419,6 +488,11 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
       const expectedPropEntries = Object.entries(params.appProps);
       if (expectedPropEntries.length > 0) {
         const actualProps = existing.appProperties;
+        const hasAnyProps = Boolean(actualProps && typeof actualProps === 'object' && Object.keys(actualProps).length > 0);
+        if (!hasAnyProps && params.allowLegacyMissingAppProps) {
+          // Verified pre-Stage-2 canonical root folder from authoritative registry — preserve without replacing.
+          return { id: existing.id, recovered: false, created: false };
+        }
         if (!actualProps || typeof actualProps !== 'object') {
           throw new DriveFolderRepairError(
             'DRIVE_FOLDER_REPAIR_REQUIRED',
@@ -427,13 +501,32 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
           );
         }
         for (const [k, expectedVal] of expectedPropEntries) {
-          if (actualProps[k] !== expectedVal) {
+          const actualVal = actualProps[k];
+          if (actualVal === undefined && params.allowLegacyMissingAppProps) {
+            // Allow legacy root missing new Stage 2 tag keys, as long as no conflicting workspace/scope tag exists.
+            if (actualProps.veyloWorkspaceId || (k === 'veyloScope' && actualProps.veyloScope && actualProps.veyloScope !== expectedVal)) {
+              throw new DriveFolderRepairError(
+                'DRIVE_FOLDER_REPAIR_REQUIRED',
+                `Stored canonical folder for ${params.nodeLabel} carries conflicting ownership metadata.`,
+                { folderId: params.storedFolderId }
+              );
+            }
+            continue;
+          }
+          if (actualVal !== expectedVal) {
             throw new DriveFolderRepairError(
               'DRIVE_FOLDER_REPAIR_REQUIRED',
               `Stored canonical folder for ${params.nodeLabel} failed ownership metadata check (${k}).`,
               { folderId: params.storedFolderId }
             );
           }
+        }
+        if (params.allowLegacyMissingAppProps && actualProps.veyloWorkspaceId) {
+          throw new DriveFolderRepairError(
+            'DRIVE_FOLDER_REPAIR_REQUIRED',
+            `Stored legacy root folder for ${params.nodeLabel} is unexpectedly scoped to a specific workspace.`,
+            { folderId: params.storedFolderId }
+          );
         }
       }
       return { id: existing.id, recovered: false, created: false };
@@ -449,7 +542,26 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
       return { id: recovered.id, recovered: true, created: false };
     }
 
-    // 3. Create once, with immutable appProperties for future safe recovery.
+    // 3. Before creating a global root, fail closed if any unmapped folder(s) with the canonical name already exist.
+    //    Never guess by name or creation order, and never silently create a duplicate root folder.
+    if (params.failIfUnmappedNameExists) {
+      const candidates = await listFoldersByExactName({
+        accessToken: params.accessToken,
+        name: params.displayName,
+        parentId: params.expectedParentId,
+      });
+      if (candidates.length > 0) {
+        throw new DriveFolderRepairError(
+          candidates.length > 1 ? 'DUPLICATE_DRIVE_FOLDERS_DETECTED' : 'DRIVE_FOLDER_REPAIR_REQUIRED',
+          candidates.length > 1
+            ? `Multiple existing "${params.displayName}" folders were found without a canonical binding. Admin must bind the original root folder ID before continuing.`
+            : `An existing "${params.displayName}" folder was found without a canonical binding. Refusing to create a duplicate root folder; bind the original folder ID first.`,
+          { duplicateFolderIds: candidates.map((c) => c.id) }
+        );
+      }
+    }
+
+    // 4. Create once, with immutable appProperties for future safe recovery.
     const created = await createDriveFolder({
       accessToken: params.accessToken,
       name: params.displayName,
@@ -566,6 +678,14 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
       );
     }
 
+    if (options.identityRegistry) {
+      await options.identityRegistry.recordUserDriveIdentity({
+        firebaseUid: params.userId,
+        workspaceId: params.workspaceId,
+        driveFolderId: saved.memberRootFolderId,
+      });
+    }
+
     return saved;
   };
 
@@ -579,6 +699,10 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
       encryptedRefreshTokenReference?: string | null;
       membershipId?: string | null;
       accessToken: string;
+      /** Explicit pre-Stage-2 legacy root folder ID to adopt if PostgreSQL has no root_folder_id yet. */
+      legacyRootFolderId?: string | null;
+      /** Google account email associated with the legacy root mapping, checked before adoption. */
+      legacyDriveAccountEmail?: string | null;
       onCheckpoint?: (cp: Stage2ProvisionCheckpoint) => void | Promise<void>;
     }): Promise<ProvisionWorkspaceRootResult> {
       return withWorkspaceLock(params.workspaceId, async () => {
@@ -586,17 +710,61 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
         const existingShared = await repository.getSharedFolders(params.workspaceId);
         const reusedExistingWorkspaceRoot = Boolean(existingConn?.workspaceRootFolderId);
 
+        // Priority 1: authoritative Firestore workspaces/{workspaceId}.rootFolderId.
+        // Priority 2: existing PostgreSQL canonical root_folder_id (must match Firestore if both exist).
+        // Priority 3: verified legacy registry root_folder_id (never silently create a parallel root).
+        let fsWorkspace: Awaited<ReturnType<DriveIdentityRegistry['getWorkspaceIdentity']>> = null;
+        if (options.identityRegistry) {
+          const checked = await options.identityRegistry.assertPostgresMatchesFirestore({
+            workspaceId: params.workspaceId,
+            pgRootFolderId: existingConn?.rootFolderId ?? null,
+            pgWorkspaceFolderId: existingConn?.workspaceRootFolderId ?? null,
+            pgMembersFolderId: existingConn?.membersFolderId ?? null,
+            pgSharedFolderId: existingShared?.sharedRootFolderId ?? null,
+          });
+          fsWorkspace = checked.workspace;
+        }
+        let candidateRootId: string | null =
+          fsWorkspace?.rootFolderId ?? existingConn?.rootFolderId ?? null;
+        let adoptingLegacyRoot = false;
+        if (!candidateRootId) {
+          let legacyId = params.legacyRootFolderId?.trim() || null;
+          let legacyEmail = params.legacyDriveAccountEmail?.trim() || null;
+          if (!legacyId && options.getLegacyRootFolderId) {
+            const legacyRec = await options.getLegacyRootFolderId(params.workspaceId).catch(() => null);
+            legacyId = legacyRec?.rootFolderId?.trim() || null;
+            legacyEmail = legacyEmail || legacyRec?.driveAccountEmail?.trim() || null;
+          }
+          if (legacyId) {
+            if (
+              legacyEmail &&
+              params.googleAccountId &&
+              legacyEmail.toLowerCase() !== params.googleAccountId.trim().toLowerCase()
+            ) {
+              throw new WorkspaceDriveAccessError(
+                409,
+                'DRIVE_ACCOUNT_MISMATCH',
+                'Connected Google account does not match the account associated with the original Veylo CRM root folder.'
+              );
+            }
+            candidateRootId = legacyId;
+            adoptingLegacyRoot = true;
+          }
+        }
+
         try {
           await params.onCheckpoint?.('verify_workspace_root');
           const veyloRoot = await ensureCanonicalFolder({
             accessToken: params.accessToken,
-            storedFolderId: existingConn?.rootFolderId,
+            storedFolderId: candidateRootId,
             displayName: WORKSPACE_ROOT_PARENT_NAME,
             appProps: {
               veyloScope: 'veylo_global_root',
               veyloNodeKey: 'veylo_root',
             },
-            nodeLabel: 'Veylo root',
+            nodeLabel: `${WORKSPACE_ROOT_PARENT_NAME} root`,
+            allowLegacyMissingAppProps: adoptingLegacyRoot || Boolean(existingConn?.rootFolderId),
+            failIfUnmappedNameExists: true,
           });
 
           const wsRoot = await ensureCanonicalFolder({
@@ -714,6 +882,18 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
             connectedAt: existingConn?.connectedAt ?? new Date(),
             verifiedAt: new Date(),
           });
+
+          if (options.identityRegistry) {
+            await options.identityRegistry.recordWorkspaceDriveIdentity({
+              workspaceId: params.workspaceId,
+              rootFolderId: veyloRoot.id,
+              workspaceFolderId: wsRoot.id,
+              membersFolderId: membersContainer.id,
+              sharedFolderId: sharedRoot.id,
+              driveConnectionStatus: 'ready',
+              driveAccountEmail: params.googleAccountId ?? existingConn?.googleAccountId ?? null,
+            });
+          }
 
           await params.onCheckpoint?.('completed');
           return {
@@ -1094,6 +1274,35 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
         );
       }
 
+      if (options.identityRegistry) {
+        // Authoritative Firestore file registry keyed strictly by Google Drive fileId.
+        // If this fails, do NOT report a successful registration — caller can retry safely.
+        await options.identityRegistry.registerCanonicalDriveFile({
+          driveFileId: uploaded.id,
+          workspaceId: params.workspaceId,
+          ownerUid: params.authenticatedUserId,
+          parentFolderId: target.folderId,
+          subfolderKind: params.subfolder,
+          sourceCategory: params.sourceCategory || params.subfolder,
+          contentType: mimeType,
+          sizeBytes: params.bytes.byteLength,
+          sha256Checksum,
+          version: 1,
+          revision: 1,
+          originalFilename: cleanName,
+          isShared: target.isShared,
+          syncStatus: 'synced',
+          status: 'active',
+          appProperties: {
+            veyloWorkspaceId: params.workspaceId,
+            veyloOwnerUid: params.authenticatedUserId,
+            veyloSubfolder: params.subfolder,
+            veyloSha256: sha256Checksum,
+            ...(params.uploadOperationId ? { veyloUploadOpId: params.uploadOperationId } : {}),
+          },
+        });
+      }
+
       return repository.registerDriveFile({
         workspaceId: params.workspaceId,
         ownerUid: params.authenticatedUserId,
@@ -1216,7 +1425,15 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
           'Your access to this workspace Drive storage has been revoked or suspended.'
         );
       }
-      // Never accept raw Drive file ID without canonical PG ownership record
+      // Never accept raw Drive file ID without canonical Firestore / PG ownership record
+      if (options.identityRegistry) {
+        await options.identityRegistry.resolveAuthorizedDriveFile({
+          workspaceId: params.workspaceId,
+          firebaseUid: params.authenticatedUserId,
+          isCompanyAdmin: params.isWorkspaceAdmin,
+          driveFileId: params.driveFileId,
+        });
+      }
       const record = await repository.getDriveFileById(params.workspaceId, params.driveFileId);
       if (!record) {
         throw new WorkspaceDriveAccessError(
@@ -1230,6 +1447,27 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
           403,
           'CROSS_USER_FILE_FORBIDDEN',
           'Forbidden: you cannot access another member\'s private file.'
+        );
+      }
+      // Verify file still exists, is not trashed, and remains inside its registered parent folder (detects moved files)
+      const metaNode = await driveGetNodeById(params.accessToken, record.driveFileId);
+      if (!metaNode || metaNode.trashed) {
+        throw new WorkspaceDriveAccessError(404, 'DRIVE_FILE_NOT_FOUND', 'File no longer exists on Google Drive.');
+      }
+      if (
+        Array.isArray(metaNode.parents) &&
+        metaNode.parents.length > 0 &&
+        record.parentFolderId &&
+        !metaNode.parents.includes(record.parentFolderId)
+      ) {
+        throw new DriveIdentityError(
+          409,
+          'DRIVE_IDENTITY_PARENT_MISMATCH',
+          'Google Drive file has been moved outside its registered parent folder.',
+          {
+            driveFileId: record.driveFileId,
+            expectedParentFolderId: record.parentFolderId,
+          }
         );
       }
       const resp = await fetchImpl(
@@ -1283,6 +1521,14 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
           'Your access to this workspace Drive storage has been revoked or suspended.'
         );
       }
+      if (options.identityRegistry) {
+        await options.identityRegistry.resolveAuthorizedDriveFile({
+          workspaceId: params.workspaceId,
+          firebaseUid: params.authenticatedUserId,
+          isCompanyAdmin: params.isWorkspaceAdmin,
+          driveFileId: params.driveFileId,
+        });
+      }
       const record = await repository.getDriveFileById(params.workspaceId, params.driveFileId);
       if (!record) {
         throw new WorkspaceDriveAccessError(404, 'DRIVE_FILE_NOT_FOUND', 'File is not registered to this workspace.');
@@ -1305,6 +1551,12 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
       }
       if (!resp.ok && resp.status !== 404) {
         throw new WorkspaceDriveAccessError(502, 'DRIVE_DELETE_FAILED', `Google Drive delete failed (${resp.status}).`);
+      }
+      if (options.identityRegistry) {
+        await options.identityRegistry.markDriveFileDeleted({
+          workspaceId: params.workspaceId,
+          driveFileId: record.driveFileId,
+        });
       }
       await repository.deleteDriveFileMapping(params.workspaceId, record.driveFileId);
       return { deleted: true, file: record };

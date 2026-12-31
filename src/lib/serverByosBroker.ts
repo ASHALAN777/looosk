@@ -470,10 +470,7 @@ export function createFullServerCloudByosTransport(params: {
         }
         const listJson = (await listResp.json()) as { files?: Array<{ id?: string }> };
         const matches = (listJson.files || []).filter((f) => Boolean(f.id));
-        if (
-          (nodeKey === 'root' || nodeKey === 'workspace' || nodeKey?.startsWith('member:')) &&
-          matches.length > 1
-        ) {
+        if (matches.length > 1) {
           throw new ByosTransportError(
             'conflict',
             `Multiple (${matches.length}) Google Drive folders named "${name}" were detected. None were deleted or modified.`
@@ -629,7 +626,7 @@ export function createFullServerCloudByosTransport(params: {
           .catch(() => null);
         if (regEntry?.fileId) {
           const idResp = await fetchImpl(
-            `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(regEntry.fileId)}?fields=id,name,trashed,modifiedTime,version,headRevisionId`,
+            `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(regEntry.fileId)}?fields=id,name,trashed,parents,modifiedTime,version,headRevisionId`,
             { headers: { Authorization: `Bearer ${params.accessToken}` } }
           );
           if (idResp.status === 401) {
@@ -639,11 +636,18 @@ export function createFullServerCloudByosTransport(params: {
             const meta = (await idResp.json()) as {
               id?: string;
               trashed?: boolean;
+              parents?: string[];
               modifiedTime?: string;
               version?: string;
               headRevisionId?: string;
             };
             if (meta.id && !meta.trashed) {
+              if (Array.isArray(meta.parents) && meta.parents.length > 0 && !meta.parents.includes(parentId)) {
+                throw new ByosTransportError(
+                  'conflict',
+                  `DRIVE_FOLDER_REPAIR_REQUIRED: Registered Drive file ${meta.id} is no longer inside its expected parent folder.`
+                );
+              }
               const versionToken = meta.headRevisionId || meta.version || meta.modifiedTime;
               fileMetaCache.set(cleanPath, {
                 parentId,
@@ -663,7 +667,14 @@ export function createFullServerCloudByosTransport(params: {
                 },
               };
             }
+            // Registered canonical file was trashed/deleted: NEVER silently fall back to another file with the same name!
+            return { parentId, fileName, cleanPath, memberUid, file: null };
           }
+          if (idResp.status === 404) {
+            // Registered canonical file is gone: NEVER silently substitute a similarly named file!
+            return { parentId, fileName, cleanPath, memberUid, file: null };
+          }
+          throw new Error(`Google Drive canonical file ID lookup failed (${idResp.status}).`);
         }
       }
       const q = encodeURIComponent(

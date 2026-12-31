@@ -4,6 +4,10 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { createApp } from '../../server.ts';
 import { createByosWorkspaceCoordinator } from '../../src/lib/byosExclusivity.ts';
 import {
+  createDriveIdentityRegistry,
+  createInMemoryDriveIdentityFirestore,
+} from '../../src/lib/driveIdentityRegistry.ts';
+import {
   createGoogleByosTokenStore,
   type DurableCredentialBackend,
   type EncryptedCredentialEnvelope,
@@ -349,9 +353,12 @@ describe('Stage 2 Google Drive BYOS remediation (PGlite-backed)', () => {
       encryptionSecret: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
     });
     const coordinator = createByosWorkspaceCoordinator({ tokenStore });
+    const identityFirestore = createInMemoryDriveIdentityFirestore();
+    const driveIdentityRegistry = createDriveIdentityRegistry(() => identityFirestore);
     const app = await createApp({
       enableVite: false,
       postgresExecutor: executor,
+      driveIdentityRegistry,
       firestoreApi: {
         isWorkspacePassActive: async () => true,
         isWorkspaceSuspended: async () => false,
@@ -438,12 +445,18 @@ describe('Stage 2 Google Drive BYOS remediation (PGlite-backed)', () => {
     expect(retryRes.body.ok).toBe(true);
     expect(retryRes.body.connection.connectionStatus).toBe('ready');
     expect(retryRes.body.adminFolder.crmFolderId).toBeTruthy();
-    expect(mockDrive.createdFolderNames).toContain('Veylo');
+    expect(mockDrive.createdFolderNames).toContain('Veylo CRM');
     expect(mockDrive.createdFolderNames).toContain('Workspace_ws_s2_owner');
     expect(mockDrive.createdFolderNames).toContain('Members');
     expect(mockDrive.createdFolderNames).toContain('WorkspaceShared');
     expect(mockDrive.createdFolderNames).toContain('Admin_ws_s2_owner');
-    expect(mockDrive.createdFolderNames).not.toContain('Veylo CRM');
+    expect(mockDrive.createdFolderNames).not.toContain('Veylo');
+
+    const wsIdentity = await driveIdentityRegistry.getWorkspaceIdentity('ws_s2_owner');
+    expect(wsIdentity?.rootFolderId).toBe(retryRes.body.connection.rootFolderId);
+    expect(wsIdentity?.workspaceFolderId).toBe(retryRes.body.connection.workspaceRootFolderId);
+    const userIdentity = await driveIdentityRegistry.getUserIdentity('ws_s2_owner');
+    expect(userIdentity?.driveFolderId).toBe(retryRes.body.adminFolder.memberRootFolderId);
 
     const countAfterFirst = mockDrive.createdFolderNames.length;
 
@@ -487,7 +500,7 @@ describe('Stage 2 Google Drive BYOS remediation (PGlite-backed)', () => {
     expect(files.length).toBe(1);
     expect(files[0].originalFilename).toBe('crm_manifest.json');
     expect(files[0].parentFolderId).toBe(retryRes.body.adminFolder.crmFolderId);
-    expect(mockDrive.createdFolderNames).not.toContain('Veylo CRM');
+    expect(mockDrive.createdFolderNames).not.toContain('Veylo');
 
     // 5b. Stage 2 downloadBinaryStream blocks unregistered foreign Drive file IDs (403 workspace_mismatch)
     const binaryTransport = activeConn!.transport as unknown as {

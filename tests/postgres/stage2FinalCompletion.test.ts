@@ -9,6 +9,10 @@ import {
   uploadCrmAttachment,
 } from '../../src/lib/byosFiles.ts';
 import {
+  createDriveIdentityRegistry,
+  createInMemoryDriveIdentityFirestore,
+} from '../../src/lib/driveIdentityRegistry.ts';
+import {
   createGoogleByosTokenStore,
   type DurableCredentialBackend,
   type EncryptedCredentialEnvelope,
@@ -543,9 +547,12 @@ describe('Stage 2 Final Completion & Verification Regressions', () => {
       });
     };
 
+    const driveIdentityFirestore = createInMemoryDriveIdentityFirestore();
+    const driveIdentityRegistry = createDriveIdentityRegistry(() => driveIdentityFirestore);
     const app = await createApp({
       enableVite: false,
       postgresExecutor: executor,
+      driveIdentityRegistry,
       syncSseBroker: baseSse,
       firestoreApi: {
         isWorkspacePassActive: async () => true,
@@ -633,6 +640,9 @@ describe('Stage 2 Final Completion & Verification Regressions', () => {
     expect(upRes.body.fileLink.driveFileId).toBeTruthy();
     expect(upRes.body.fileLink.sourceCategory).toBe('attachment');
     const driveFileId = String(upRes.body.fileLink.driveFileId);
+    const regFile = await driveIdentityRegistry.getCanonicalFile(driveFileId);
+    expect(regFile?.driveFileId).toBe(driveFileId);
+    expect(regFile?.workspaceId).toBe(wsId);
 
     const fileLinkHead = await syncHub.getRecordByKey(wsId, 'fileLinks', driveFileId);
     expect(fileLinkHead).not.toBeNull();

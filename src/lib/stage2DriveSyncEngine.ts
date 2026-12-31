@@ -4,6 +4,10 @@ import {
   DriveFolderRepairError,
 } from './driveFolderRegistry.ts';
 import {
+  DriveIdentityError,
+  type DriveIdentityRegistry,
+} from './driveIdentityRegistry.ts';
+import {
   type ParquetCodecName,
   type ParquetColumnSchema,
   type ParquetRow,
@@ -346,6 +350,8 @@ export interface Stage2DriveSyncEngineOptions {
       errorMessage?: string;
     }>;
   };
+  /** Optional Firestore-authoritative Drive identity registry (enforces mismatch checks & registers canonical driveFileIds). */
+  identityRegistry?: DriveIdentityRegistry;
 }
 
 class Stage2CorruptJournalError extends Error {
@@ -1129,6 +1135,32 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
           };
         }
 
+        if (options.identityRegistry) {
+          try {
+            await options.identityRegistry.assertPostgresMatchesFirestore({
+              workspaceId,
+              pgRootFolderId: conn.rootFolderId,
+              pgWorkspaceFolderId: conn.workspaceRootFolderId,
+              pgMembersFolderId: conn.membersFolderId,
+            });
+          } catch (idErr) {
+            const msg = idErr instanceof Error ? idErr.message : String(idErr);
+            const code = idErr instanceof DriveIdentityError ? idErr.code : 'DRIVE_IDENTITY_MISMATCH';
+            return {
+              synced: false,
+              workspaceId,
+              syncedOpsCount: 0,
+              collectionsUpdated: [],
+              filesUploaded: [],
+              failedCollections: [],
+              lastSyncedSeqNo: 0,
+              verifiedAt: null,
+              errorCode: code,
+              errorMessage: msg,
+            };
+          }
+        }
+
         let accessToken: string;
         try {
           const tok = await options.getAccessToken(workspaceId);
@@ -1208,8 +1240,57 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
           memberFolders.find((m) => m.memberRole === 'company_admin' && m.crmFolderId) ??
           null;
 
-        // If no pending ops, return current honest status
-        if (pendingRes.rows.length === 0) {
+        // Collect baseline groups if a manual force sync runs with zero pending sync_operations
+        // (e.g., pre-Stage-2 records that exist in PostgreSQL sync_records without a verified Drive snapshot).
+        const baselineGroups = new Map<
+          string,
+          { ownerUid: string; module: string; baselineWatermarkSeq: number }
+        >();
+        if (pendingRes.rows.length === 0 && params.force) {
+          const recAggRes = await options.executor.query<{
+            owner_uid: string | null;
+            module: string;
+            max_seq: string | number | null;
+          }>(
+            `SELECT owner_uid, module, MAX(last_seq_no) AS max_seq
+             FROM sync_records
+             WHERE workspace_id = $1
+             GROUP BY owner_uid, module`,
+            [workspaceId]
+          );
+          for (const row of recAggRes.rows) {
+            const mod = String(row.module || 'other');
+            const rawOwner = row.owner_uid ? String(row.owner_uid).trim() : '';
+            const resolvedOwnerUid =
+              rawOwner || (WORKSPACE_SINGLETON_MODULES.has(mod) ? fallbackAdminMember?.userId || '' : '');
+            if (!resolvedOwnerUid) continue;
+            if (params.restrictToOwnerUid && resolvedOwnerUid !== params.restrictToOwnerUid) continue;
+            const targetMember = memberByUid.get(resolvedOwnerUid);
+            if (!targetMember?.crmFolderId) continue;
+            const maxSeq = Number(row.max_seq || 0);
+            const existingCol = await options.repository.getCollectionSync(
+              workspaceId,
+              targetMember.userId,
+              mod
+            );
+            const needsBaseline =
+              !existingCol ||
+              existingCol.syncStatus !== 'synced' ||
+              !existingCol.manifestFileId ||
+              !existingCol.latestSnapshotFileId ||
+              maxSeq > existingCol.lastSyncedSeq;
+            if (needsBaseline) {
+              baselineGroups.set(`${targetMember.userId}::${mod}`, {
+                ownerUid: targetMember.userId,
+                module: mod,
+                baselineWatermarkSeq: maxSeq,
+              });
+            }
+          }
+        }
+
+        // If no pending ops AND no unverified baseline collections, return current honest status
+        if (pendingRes.rows.length === 0 && baselineGroups.size === 0) {
           const st = await getStatusInternal(workspaceId);
           return {
             synced: st.failedOpsCount === 0 && st.pendingOpsCount === 0,
@@ -1257,7 +1338,18 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
           serverReceivedAt: string;
           schemaVersion: number;
         }
-        const groups = new Map<string, { ownerUid: string; module: string; ops: PendingOpRow[] }>();
+        const groups = new Map<
+          string,
+          { ownerUid: string; module: string; ops: PendingOpRow[]; baselineWatermarkSeq?: number }
+        >();
+        for (const [k, bg] of baselineGroups.entries()) {
+          groups.set(k, {
+            ownerUid: bg.ownerUid,
+            module: bg.module,
+            ops: [],
+            baselineWatermarkSeq: bg.baselineWatermarkSeq,
+          });
+        }
         const unprovisionedByOwner = new Map<string, { ownerUid: string; module: string; opIds: string[] }>();
 
         for (const r of pendingRes.rows) {
@@ -1362,6 +1454,18 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
 
         if (groups.size === 0) {
           const st = await getStatusInternal(workspaceId);
+          if (unprovisionedByOwner.size === 0) {
+            return {
+              synced: true,
+              workspaceId,
+              syncedOpsCount: 0,
+              collectionsUpdated: [],
+              filesUploaded: [],
+              failedCollections: [],
+              lastSyncedSeqNo: st.lastSyncedSeqNo,
+              verifiedAt: st.lastVerifiedDriveSaveAt,
+            };
+          }
           return {
             synced: false,
             workspaceId,
@@ -1394,21 +1498,29 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
         for (const group of groups.values()) {
           const member = memberByUid.get(group.ownerUid)!;
           const spec = getCollectionSchemaSpec(group.module);
-          const candidateOpIds = group.ops.map((o) => o.operationId);
+          const isBaselineGroup = group.ops.length === 0 && group.baselineWatermarkSeq !== undefined;
+          let claimedOps: PendingOpRow[] = [];
+          let opIds: string[] = [];
+          let groupWatermarkSeq = group.baselineWatermarkSeq ?? 0;
 
-          // Atomically claim lease so two concurrent workers cannot process the same operation
-          const claimedOpIds = await claimOperationsForSync({
-            workspaceId,
-            opIds: candidateOpIds,
-            force: params.force,
-          });
-          if (claimedOpIds.length === 0) {
-            continue;
+          if (!isBaselineGroup) {
+            const candidateOpIds = group.ops.map((o) => o.operationId);
+
+            // Atomically claim lease so two concurrent workers cannot process the same operation
+            const claimedOpIds = await claimOperationsForSync({
+              workspaceId,
+              opIds: candidateOpIds,
+              force: params.force,
+            });
+            if (claimedOpIds.length === 0) {
+              continue;
+            }
+            const claimedSet = new Set(claimedOpIds);
+            claimedOps = group.ops.filter((o) => claimedSet.has(o.operationId));
+            opIds = claimedOps.map((o) => o.operationId);
+            groupWatermarkSeq = claimedOps.reduce((m, o) => Math.max(m, o.seqNo), 0);
           }
-          const claimedSet = new Set(claimedOpIds);
-          const claimedOps = group.ops.filter((o) => claimedSet.has(o.operationId));
-          const opIds = claimedOps.map((o) => o.operationId);
-          const groupWatermarkSeq = claimedOps.reduce((m, o) => Math.max(m, o.seqNo), 0);
+
           const existingCol = await options.repository.getCollectionSync(
             workspaceId,
             group.ownerUid,
@@ -1416,7 +1528,12 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
           );
 
           // Only skip ops when every single op is VERIFIED present in Drive's journal (never blind seq skip)
-          if (existingCol && groupWatermarkSeq <= existingCol.lastSyncedSeq && existingCol.journalFileId) {
+          if (
+            !isBaselineGroup &&
+            existingCol &&
+            groupWatermarkSeq <= existingCol.lastSyncedSeq &&
+            existingCol.journalFileId
+          ) {
             try {
               const priorJournalBuf = await driveDownloadBytes(accessToken, existingCol.journalFileId);
               if (priorJournalBuf) {
@@ -1859,6 +1976,105 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
               sha256: sha256Hex(manifestBytes),
             });
 
+            if (options.identityRegistry) {
+              // Register all four SHA-256-verified artifacts strictly by actual Google Drive fileId
+              // BEFORE marking sync_operations as synced in PostgreSQL.
+              await Promise.all([
+                options.identityRegistry.registerCanonicalDriveFile({
+                  driveFileId: schemaFileId,
+                  workspaceId,
+                  ownerUid: group.ownerUid,
+                  parentFolderId: colFolderId,
+                  subfolderKind: 'crm',
+                  sourceCategory: `crm_schema_${group.module}`,
+                  collection: group.module,
+                  contentType: 'application/json',
+                  sizeBytes: schemaBytes.byteLength,
+                  sha256Checksum: schemaSha,
+                  version: spec.schemaVersion,
+                  revision: spec.schemaVersion,
+                  originalFilename: 'schema.json',
+                  isShared: false,
+                  syncStatus: 'synced',
+                  status: 'active',
+                  appProperties: {
+                    veyloWorkspaceId: workspaceId,
+                    veyloOwnerUid: group.ownerUid,
+                    veyloArtifact: `schema:${group.module}`,
+                  },
+                }),
+                options.identityRegistry.registerCanonicalDriveFile({
+                  driveFileId: snapshotFileId,
+                  workspaceId,
+                  ownerUid: group.ownerUid,
+                  parentFolderId: snapshotsFolderId,
+                  subfolderKind: 'crm',
+                  sourceCategory: `crm_parquet_${group.module}`,
+                  collection: group.module,
+                  contentType: 'application/vnd.apache.parquet',
+                  sizeBytes: pq.sizeBytes,
+                  sha256Checksum: pq.sha256,
+                  version: nextVersion,
+                  revision: nextVersion,
+                  originalFilename: partName,
+                  isShared: false,
+                  syncStatus: 'synced',
+                  status: 'active',
+                  appProperties: {
+                    veyloWorkspaceId: workspaceId,
+                    veyloOwnerUid: group.ownerUid,
+                    veyloArtifact: `snapshot:${group.module}:v${nextVersion}`,
+                  },
+                }),
+                options.identityRegistry.registerCanonicalDriveFile({
+                  driveFileId: journalFileId,
+                  workspaceId,
+                  ownerUid: group.ownerUid,
+                  parentFolderId: journalFolderId,
+                  subfolderKind: 'crm',
+                  sourceCategory: `crm_journal_${group.module}`,
+                  collection: group.module,
+                  contentType: 'application/x-ndjson',
+                  sizeBytes: journalBytes.byteLength,
+                  sha256Checksum: journalSha,
+                  version: nextVersion,
+                  revision: nextVersion,
+                  originalFilename: 'changes.jsonl',
+                  isShared: false,
+                  syncStatus: 'synced',
+                  status: 'active',
+                  appProperties: {
+                    veyloWorkspaceId: workspaceId,
+                    veyloOwnerUid: group.ownerUid,
+                    veyloArtifact: `journal:${group.module}`,
+                  },
+                }),
+                options.identityRegistry.registerCanonicalDriveFile({
+                  driveFileId: manifestFileId,
+                  workspaceId,
+                  ownerUid: group.ownerUid,
+                  parentFolderId: colFolderId,
+                  subfolderKind: 'crm',
+                  sourceCategory: `crm_manifest_${group.module}`,
+                  collection: group.module,
+                  contentType: 'application/json',
+                  sizeBytes: manifestBytes.byteLength,
+                  sha256Checksum: sha256Hex(manifestBytes),
+                  version: nextVersion,
+                  revision: nextVersion,
+                  originalFilename: 'manifest.json',
+                  isShared: false,
+                  syncStatus: 'synced',
+                  status: 'active',
+                  appProperties: {
+                    veyloWorkspaceId: workspaceId,
+                    veyloOwnerUid: group.ownerUid,
+                    veyloArtifact: `manifest:${group.module}`,
+                  },
+                }),
+              ]);
+            }
+
             // 7. Commit canonical metadata + mark exact operations as synced (PostgreSQL records preserved!)
             await options.repository.upsertCollectionSync({
               workspaceId,
@@ -1992,7 +2208,8 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
             : new Date(String(minRetryRaw)).toISOString()
           : null;
 
-        const verifiedAt = failedCollections.length === 0 && syncedOpsCount > 0
+        const verifiedWorkDone = syncedOpsCount > 0 || collectionsUpdated.length > 0;
+        const verifiedAt = failedCollections.length === 0 && verifiedWorkDone
           ? new Date(nowMs()).toISOString()
           : null;
 
@@ -2035,7 +2252,7 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
         );
 
         return {
-          synced: failedCollections.length === 0 && syncedOpsCount > 0,
+          synced: failedCollections.length === 0 && verifiedWorkDone,
           workspaceId,
           syncedOpsCount,
           collectionsUpdated,

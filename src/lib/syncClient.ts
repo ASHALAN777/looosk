@@ -2297,12 +2297,29 @@ export class WorkspaceSyncController {
       );
       const data = (await resp.json().catch(() => ({}))) as {
         archived?: boolean;
+        stage?: number;
+        synced?: boolean;
+        syncedOpsCount?: number;
+        filesUploaded?: Array<{ path?: string }>;
         errorMessage?: string;
         error?: string;
         reason?: string;
         errorCode?: string;
+        reconnectRequired?: boolean;
       };
       await this.refreshStatus();
+      const isStage2Verified = data.stage === 2 && data.synced === true;
+      if (resp.ok && isStage2Verified) {
+        const count = Number(data.syncedOpsCount ?? 0);
+        const uploaded = Array.isArray(data.filesUploaded) ? data.filesUploaded.length : 0;
+        if (count === 0 && uploaded === 0) {
+          return { ok: true, message: 'All workspace data is already synced and verified in Google Drive.' };
+        }
+        return {
+          ok: true,
+          message: `Verified Stage 2 Google Drive sync complete (${uploaded} file${uploaded === 1 ? '' : 's'} verified).`,
+        };
+      }
       if (!resp.ok || !data.archived) {
         if (resp.ok && data.reason === 'nothing_to_archive') {
           if (
@@ -2321,11 +2338,13 @@ export class WorkspaceSyncController {
           message:
             data.errorMessage ||
             data.error ||
-            (data.reason === 'archive_lock_busy'
-              ? 'Another Drive archive is already in progress. Please wait a moment.'
-              : data.errorCode === 'cloud_disconnected'
-                ? 'Google Drive folder provisioning is not complete yet. Verify Drive setup in Settings.'
-                : 'Unable to complete backup archive right now.'),
+            (data.reconnectRequired || data.errorCode === 'DRIVE_RECONNECT_REQUIRED'
+              ? 'Google Drive authorization expired. Please reconnect Google Drive.'
+              : data.errorCode === 'SYNC_IN_PROGRESS' || data.reason === 'archive_lock_busy'
+                ? 'Another Drive sync is already in progress. Please wait a moment.'
+                : data.errorCode === 'DRIVE_CONNECTION_NOT_READY' || data.errorCode === 'cloud_disconnected'
+                  ? 'Google Drive folder provisioning is not complete yet. Verify Drive setup in Settings.'
+                  : 'Unable to complete verified Google Drive sync right now.'),
         };
       }
       return { ok: true, message: 'Verified backup completed to Google Drive.' };
