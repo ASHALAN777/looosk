@@ -8,8 +8,31 @@ import type {
   GoogleByosTokenStore,
   StoredGoogleByosToken,
 } from '../../src/lib/googleByosTokens';
-import { createFullServerCloudByosTransport } from '../../src/lib/serverByosBroker';
+import {
+  createDriveFolderRegistry,
+  createInMemoryFolderRegistryBackend,
+} from '../../src/lib/driveFolderRegistry';
+import {
+  createFullServerCloudByosTransport,
+  createServerByosBroker,
+} from '../../src/lib/serverByosBroker';
 import type { WorkspaceBackupSnapshot } from '../../src/types/crm';
+
+async function createLegacyTestBroker(tokenStore: GoogleByosTokenStore, fetchMock: typeof fetch) {
+  const backend = createInMemoryFolderRegistryBackend();
+  const folderRegistry = createDriveFolderRegistry({ backend });
+  const initial = await folderRegistry.getRecord('ws_team_a');
+  await backend.set({
+    ...initial,
+    hierarchyMode: 'legacy_three_level',
+    connectionStatus: 'connected',
+  });
+  return createServerByosBroker({
+    tokenStore,
+    oauthFetch: fetchMock,
+    folderRegistry,
+  });
+}
 
 const TEST_CALLERS: Record<string, VerifiedCaller> = {
   'tok-owner-a': {
@@ -361,6 +384,7 @@ function createStatefulMultiCloudOAuthFetch(options?: { failManifestWritesRemain
       provider: providerId,
       accessToken,
       fetchImpl: fetchMock,
+      hierarchyMode: 'legacy_three_level',
     });
     await savePartitionedWorkspace(transport, snapshot, { workspaceId });
   };
@@ -564,6 +588,7 @@ describe('Server-Brokered BYOS Cloud Attachments API (Google Drive, RBAC, Concur
         verifyMasterToken: async (t) => TEST_CALLERS[t] || null,
         firestoreApi: makeFirestoreMockForTeam('assigned', providerId),
         googleByosTokenStore: tokenStore,
+        byosBroker: await createLegacyTestBroker(tokenStore, fetchMock),
         oauthFetch: fetchMock,
       });
 
@@ -675,6 +700,7 @@ describe('Server-Brokered BYOS Cloud Attachments API (Google Drive, RBAC, Concur
       verifyMasterToken: async (t) => TEST_CALLERS[t] || null,
       firestoreApi: makeFirestoreMockForTeam('all', 'google-drive'),
       googleByosTokenStore: tokenStore,
+      byosBroker: await createLegacyTestBroker(tokenStore, fetchMock),
       oauthFetch: fetchMock,
     });
 
@@ -767,6 +793,7 @@ describe('Server-Brokered BYOS Cloud Attachments API (Google Drive, RBAC, Concur
       verifyMasterToken: async (t) => TEST_CALLERS[t] || null,
       firestoreApi: makeFirestoreMockForTeam('all', 'google-drive'),
       googleByosTokenStore: tokenStore,
+      byosBroker: await createLegacyTestBroker(tokenStore, failOnManifestFetch),
       oauthFetch: failOnManifestFetch,
     });
 

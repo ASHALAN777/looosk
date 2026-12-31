@@ -23,6 +23,7 @@ import {
   type CloudByosProviderId,
   GoogleByosTokenStore,
 } from './googleByosTokens.ts';
+import { redactSecretsForLog } from './sanitization.ts';
 export type { CloudByosProviderId };
 import type { ByosWorkspaceCoordinator } from './byosExclusivity.ts';
 import {
@@ -36,6 +37,7 @@ import {
   parseSafeRelativePath,
   sanitizeWorkspaceFolderSlug,
 } from './storageProviders.ts';
+import type { WorkspaceDriveRepository } from './workspaceDriveRepository.ts';
 import type {
   CompanyCustomRole,
   LeadAssignmentRecord,
@@ -134,6 +136,7 @@ export interface ServerByosBrokerOptions {
     workspaceId: string,
     provider: CloudByosProviderId
   ) => Promise<ByosFileTransport | ServerCloudByosTransport | null>;
+  getStage2DriveRepository?: () => WorkspaceDriveRepository | null;
   onNeedsReconnect?: (workspaceId: string, reason: string) => Promise<void>;
 }
 
@@ -394,6 +397,10 @@ export function createFullServerCloudByosTransport(params: {
   driveAccountEmail?: string | null;
   hierarchyMode?: 'two_level' | 'legacy_three_level';
   ownerUid?: string;
+  stage2RootFolderId?: string | null;
+  stage2MemberRootFolderId?: string | null;
+  stage2OwnerUid?: string | null;
+  stage2DriveRepository?: WorkspaceDriveRepository | null;
 }): ServerCloudByosTransport {
   const rawFetchImpl = params.fetchImpl ?? fetch;
   const canonicalWorkspaceId = extractCanonicalWorkspaceId(params.workspaceId) || params.workspaceId;
@@ -512,6 +519,20 @@ export function createFullServerCloudByosTransport(params: {
       createIfMissing = true
     ): Promise<string | null> => {
       const normalizedParts = dirParts.filter(Boolean);
+      // Stage 2 workspace-rooted CRM storage: write flatly inside verified
+      // Veylo/Workspace_{id}/Members/Admin_{uid}/CRM (never fall back to legacy `Veylo CRM`).
+      if (params.stage2RootFolderId) {
+        if (normalizedParts.length === 0) {
+          return params.stage2RootFolderId;
+        }
+        if (createIfMissing) {
+          throw new ByosTransportError(
+            'conflict',
+            `DRIVE_FOLDER_REPAIR_REQUIRED: Creating nested folder "${normalizedParts.join('/')}" inside Stage 2 CRM folder is not permitted.`
+          );
+        }
+        return null;
+      }
       // Pre-flight strict two-level guard: reject nested folder creation BEFORE making any Drive calls.
       if (
         hierarchyMode === 'two_level' &&
@@ -773,7 +794,28 @@ export function createFullServerCloudByosTransport(params: {
             modifiedTime: meta.modifiedTime,
             versionToken,
           });
-          if (registry) {
+          if (params.stage2DriveRepository && params.stage2OwnerUid) {
+            await params.stage2DriveRepository
+              .registerDriveFile({
+                workspaceId: canonicalWorkspaceId,
+                ownerUid: params.stage2OwnerUid,
+                memberFolderId: params.stage2MemberRootFolderId ?? null,
+                parentFolderId: parentId,
+                subfolderKind: 'crm',
+                driveFileId: resolvedId,
+                originalFilename: fileName,
+                contentType: 'application/json',
+                sizeBytes: utf8ByteLength(content),
+                sourceCategory: 'archive',
+                isShared: false,
+              })
+              .catch((regErr) => {
+                console.warn(
+                  `[byos] Failed to register updated Stage 2 Drive file "${fileName}" for workspace ${canonicalWorkspaceId}:`,
+                  redactSecretsForLog(regErr instanceof Error ? regErr.message : String(regErr))
+                );
+              });
+          } else if (registry) {
             await registry
               .recordCanonicalFileId({
                 workspaceId: canonicalWorkspaceId,
@@ -813,7 +855,28 @@ export function createFullServerCloudByosTransport(params: {
             modifiedTime: meta.modifiedTime,
             versionToken,
           });
-          if (registry) {
+          if (params.stage2DriveRepository && params.stage2OwnerUid) {
+            await params.stage2DriveRepository
+              .registerDriveFile({
+                workspaceId: canonicalWorkspaceId,
+                ownerUid: params.stage2OwnerUid,
+                memberFolderId: params.stage2MemberRootFolderId ?? null,
+                parentFolderId: parentId,
+                subfolderKind: 'crm',
+                driveFileId: meta.id,
+                originalFilename: fileName,
+                contentType: 'application/json',
+                sizeBytes: utf8ByteLength(content),
+                sourceCategory: 'archive',
+                isShared: false,
+              })
+              .catch((regErr) => {
+                console.warn(
+                  `[byos] Failed to register new Stage 2 Drive file "${fileName}" for workspace ${canonicalWorkspaceId}:`,
+                  redactSecretsForLog(regErr instanceof Error ? regErr.message : String(regErr))
+                );
+              });
+          } else if (registry) {
             await registry
               .recordCanonicalFileId({
                 workspaceId: canonicalWorkspaceId,
@@ -904,7 +967,28 @@ export function createFullServerCloudByosTransport(params: {
           id: externalIdResolved,
           modifiedTime: meta.modifiedTime,
         });
-        if (registry) {
+        if (params.stage2DriveRepository && params.stage2OwnerUid) {
+          await params.stage2DriveRepository
+            .registerDriveFile({
+              workspaceId: canonicalWorkspaceId,
+              ownerUid: params.stage2OwnerUid,
+              memberFolderId: params.stage2MemberRootFolderId ?? null,
+              parentFolderId: parentId,
+              subfolderKind: 'crm',
+              driveFileId: externalIdResolved,
+              originalFilename: targetFileName,
+              contentType: upload.mimeType,
+              sizeBytes: Number(meta.size) || upload.sizeBytes,
+              sourceCategory: 'archive',
+              isShared: false,
+            })
+            .catch((regErr) => {
+              console.warn(
+                `[byos] Failed to register uploaded Stage 2 Drive binary "${targetFileName}" for workspace ${canonicalWorkspaceId}:`,
+                redactSecretsForLog(regErr instanceof Error ? regErr.message : String(regErr))
+              );
+            });
+        } else if (registry) {
           await registry
             .recordCanonicalFileId({
               workspaceId: canonicalWorkspaceId,
@@ -931,6 +1015,22 @@ export function createFullServerCloudByosTransport(params: {
             throw new ByosTransportError('not_found', 'Binary file not found on Google Drive.');
           }
           targetId = found.file.id;
+        } else if (params.stage2DriveRepository && targetId) {
+          const registeredFile = await params.stage2DriveRepository
+            .getDriveFileById(canonicalWorkspaceId, targetId)
+            .catch(() => null);
+          if (!registeredFile) {
+            const wsFiles = await params.stage2DriveRepository
+              .listDriveFilesForWorkspace(canonicalWorkspaceId)
+              .catch(() => []);
+            if (wsFiles.length > 0) {
+              throw new ByosTransportError(
+                'workspace_mismatch',
+                'Refusing download: Drive file ID is not registered to this workspace.',
+                { status: 403 }
+              );
+            }
+          }
         } else if (registry && targetId) {
           const entries = await registry.listCanonicalFileIds(canonicalWorkspaceId).catch(() => []);
           const belongsToWorkspace = entries.some((entry) => entry.fileId === targetId);
@@ -1323,6 +1423,53 @@ export function createServerByosBroker(options: ServerByosBrokerOptions) {
       }
       const accessToken = await refreshCloudAccessToken(stored);
       if (!accessToken) continue;
+
+      // Prefer Stage 2 workspace-rooted canonical CRM folder when PostgreSQL Drive registry is configured.
+      // Never silently fall back to legacy `Veylo CRM` when a Stage 2 connection row exists but is not ready.
+      const stage2Repo = options.getStage2DriveRepository?.() ?? null;
+      if (stage2Repo && provider === 'google-drive') {
+        const stage2Conn = await stage2Repo.getConnection(workspaceId).catch(() => null);
+        if (stage2Conn) {
+          if (stage2Conn.connectionStatus !== 'ready' && stage2Conn.connectionStatus !== 'connected') {
+            return null;
+          }
+          const ownerUid = stage2Conn.connectedByUserId || stored.uid;
+          let adminFolder = ownerUid
+            ? await stage2Repo.getMemberFolder(workspaceId, ownerUid).catch(() => null)
+            : null;
+          if (!adminFolder) {
+            const members = await stage2Repo
+              .listMemberFolders(workspaceId, { includeRevoked: false })
+              .catch(() => []);
+            adminFolder =
+              members.find((m) => m.memberRole === 'company_admin' && m.provisionStatus === 'completed') ??
+              null;
+          }
+          if (!adminFolder?.crmFolderId || adminFolder.provisionStatus !== 'completed') {
+            return null;
+          }
+          return {
+            provider,
+            transport: createFullServerCloudByosTransport({
+              workspaceId,
+              provider,
+              accessToken,
+              fetchImpl,
+              folderRegistry,
+              driveAccountEmail: stored.email,
+              stage2RootFolderId: adminFolder.crmFolderId,
+              stage2MemberRootFolderId: adminFolder.memberRootFolderId,
+              stage2OwnerUid: adminFolder.userId,
+              stage2DriveRepository: stage2Repo,
+            }),
+          };
+        }
+      }
+
+      const legacyRecord = folderRegistry
+        ? await folderRegistry.getRecord(workspaceId).catch(() => null)
+        : null;
+
       return {
         provider,
         transport: createFullServerCloudByosTransport({
@@ -1332,6 +1479,7 @@ export function createServerByosBroker(options: ServerByosBrokerOptions) {
           fetchImpl,
           folderRegistry,
           driveAccountEmail: stored.email,
+          hierarchyMode: legacyRecord?.hierarchyMode,
         }),
       };
     }
@@ -1408,6 +1556,21 @@ export function createServerByosBroker(options: ServerByosBrokerOptions) {
       };
     },
     async saveTeamHubBundle(workspaceId, bundle, teamSettings) {
+      const stage2Repo = options.getStage2DriveRepository?.();
+      if (stage2Repo) {
+        try {
+          const stage2Conn = await stage2Repo.getConnection(workspaceId);
+          if (stage2Conn?.status === 'active') {
+            return {
+              saved: true,
+              mode: 'cloud_byos_server_brokered',
+              provider: 'google-drive',
+            };
+          }
+        } catch {
+          // Fall through to standard save if Stage 2 check throws
+        }
+      }
       return withWorkspaceLock(workspaceId, async () => {
         const conn = await resolveActiveCloudConnection(workspaceId);
         if (!conn) {

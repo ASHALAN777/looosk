@@ -25,6 +25,7 @@ import {
   getRedisTelemetrySnapshot,
   resetRedisTelemetry,
 } from '../../src/lib/redisTelemetry';
+import { createWorkspaceDistributedLockRunner } from '../../src/lib/oauthPendingStateStore';
 
 class InstrumentedRespSocket extends EventEmitter implements RedisSocketLike {
   destroyed = false;
@@ -336,5 +337,73 @@ describe('Upstash Redis Command Consumption Optimizations', () => {
     });
 
     await pool.drain();
+  });
+
+  it('captures sanitized Redis command errors in lastConnectionError and recentErrors without leaking secrets', async () => {
+    resetRedisTelemetry();
+    const pool = createRedisPool({
+      config: parseRedisUrl('redis://svc:ultra-secret-pw@localhost:6379/0', {
+        minConnections: 1,
+        maxConnections: 1,
+      }),
+      socketFactory: () =>
+        new InstrumentedRespSocket((payload) => {
+          const cmds = parseRespCommands(payload);
+          let out = '';
+          for (const args of cmds) {
+            const op = (args[0] || '').toUpperCase();
+            if (op === 'AUTH' || op === 'SELECT') out += '+OK\r\n';
+            else out += '-ERR WRONGPASS invalid password for ultra-secret-pw\r\n';
+          }
+          return out;
+        }),
+    });
+
+    await expect(pool.executeCommand(['INCR', 'k:1'], 'rateLimiter')).rejects.toThrow(/WRONGPASS/);
+    const lastErr = pool.getLastError() || '';
+    expect(lastErr).toContain('WRONGPASS');
+    expect(lastErr).not.toContain('ultra-secret-pw');
+
+    const tel = getRedisTelemetrySnapshot();
+    expect(tel.recentErrors).toHaveLength(1);
+    expect(tel.recentErrors[0]).toMatchObject({
+      component: 'rateLimiter',
+      count: 1,
+    });
+    expect(tel.recentErrors[0].message).not.toContain('ultra-secret-pw');
+
+    await pool.drain();
+  });
+
+  it('uses bounded exponential backoff on contended Drive provisioning locks to reduce Redis write polling', async () => {
+    let setCalls = 0;
+    const lockRunner = createWorkspaceDistributedLockRunner({
+      lockBackend: {
+        async setNxPx() {
+          setCalls += 1;
+          return false;
+        },
+        async compareAndDelete() {
+          return false;
+        },
+        async compareAndExtend() {
+          return false;
+        },
+        async ping() {
+          return true;
+        },
+        async close() {},
+      },
+      ttlMs: 5_000,
+      waitTimeoutMs: 1_000,
+      pollIntervalMs: 150,
+    });
+
+    await expect(lockRunner('ws_contended', async () => 'ok')).rejects.toMatchObject({
+      code: 'DRIVE_PROVISION_LOCK_BUSY',
+    });
+    // With exponential backoff (150ms -> 300ms -> 600ms), 1s window makes ~3-4 calls instead of ~14 fixed-75ms polls
+    expect(setCalls).toBeGreaterThanOrEqual(2);
+    expect(setCalls).toBeLessThanOrEqual(5);
   });
 });

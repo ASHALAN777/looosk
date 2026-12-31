@@ -127,6 +127,8 @@ export interface CrmFileLink {
   sourceCategory?: CrmFileSourceCategory;
   uploadOperationId?: string;
   linkedReferences?: CrmFileReference[];
+  byosStage?: 1 | 2;
+  driveFileId?: string;
 }
 
 export interface AttachmentOrphanRecoveryRecord {
@@ -371,6 +373,7 @@ export type DetailedSyncState =
   | 'backed-up'
   | 'conflict'
   | 'pg-unavailable'
+  | 'drive-sync-failed'
   | 'drive-needs-reconnect'
   | 'restoring';
 
@@ -410,6 +413,15 @@ export interface WorkspaceSyncUiState {
   openConflicts: SyncConflictUiRecord[];
   restoreError?: string | null;
   pendingMemoryDraftsCount?: number;
+  driveConnectionStatus?: string | null;
+  driveSyncStatus?: 'idle' | 'pending' | 'syncing' | 'synced' | 'failed' | 'needs_reconnect' | null;
+  pendingDriveOpsCount?: number;
+  failedDriveOpsCount?: number;
+  lastVerifiedDriveSeq?: number;
+  driveReconnectRequired?: boolean;
+  driveNextRetryAt?: string | null;
+  driveLastError?: string | null;
+  parquetCodec?: string | null;
 }
 
 export type WorkspacePlanId =

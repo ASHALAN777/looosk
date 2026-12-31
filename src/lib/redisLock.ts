@@ -131,9 +131,12 @@ export function createIoRedisLockBackend(
       : {}),
   });
 
-  // Prevent unhandled error event crashes when Redis temporarily disconnects
-  client.on('error', () => {
-    // Resilient wrapper falls back cleanly to in-memory lock when Redis is unreachable
+  // Prevent unhandled error event crashes while surfacing sanitized diagnostics
+  client.on('error', (err) => {
+    const safeMsg = sanitizeRedisErrorMessage(err, cfg);
+    defaultRedisTelemetry.recordError('aiLock', safeMsg, {
+      logPrefix: '[Veylo AI Lock] Redis error',
+    });
   });
 
   let connectPromise: Promise<void> | null = null;

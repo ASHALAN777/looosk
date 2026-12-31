@@ -351,6 +351,77 @@ export const POSTGRES_SYNC_MIGRATIONS: readonly PostgresMigrationDefinition[] = 
         ON oauth_pending_states (expires_at)`,
     ],
   },
+  {
+    version: 6,
+    name: '006_stage2_drive_sync_outbox',
+    statements: [
+      `ALTER TABLE sync_workspace_state
+        ADD COLUMN IF NOT EXISTS drive_sync_status TEXT NOT NULL DEFAULT 'idle'`,
+      `ALTER TABLE sync_workspace_state
+        ADD COLUMN IF NOT EXISTS drive_sync_attempts INTEGER NOT NULL DEFAULT 0`,
+      `ALTER TABLE sync_workspace_state
+        ADD COLUMN IF NOT EXISTS drive_next_retry_at TIMESTAMPTZ`,
+      `ALTER TABLE sync_workspace_state
+        ADD COLUMN IF NOT EXISTS drive_last_error TEXT`,
+      `ALTER TABLE sync_workspace_state
+        ADD COLUMN IF NOT EXISTS drive_last_synced_seq BIGINT NOT NULL DEFAULT 0`,
+      `ALTER TABLE sync_operations
+        ADD COLUMN IF NOT EXISTS drive_sync_status TEXT NOT NULL DEFAULT 'pending'`,
+      `ALTER TABLE sync_operations
+        ADD COLUMN IF NOT EXISTS drive_sync_attempts INTEGER NOT NULL DEFAULT 0`,
+      `ALTER TABLE sync_operations
+        ADD COLUMN IF NOT EXISTS drive_next_retry_at TIMESTAMPTZ`,
+      `ALTER TABLE sync_operations
+        ADD COLUMN IF NOT EXISTS drive_last_error TEXT`,
+      `CREATE INDEX IF NOT EXISTS idx_sync_ops_drive_pending
+        ON sync_operations (workspace_id, drive_sync_status, seq_no ASC)`,
+      `CREATE TABLE IF NOT EXISTS workspace_drive_collection_sync (
+        workspace_id TEXT NOT NULL REFERENCES workspace_drive_connections(workspace_id) ON DELETE RESTRICT,
+        owner_uid TEXT NOT NULL,
+        collection_name TEXT NOT NULL,
+        collection_folder_id TEXT,
+        snapshots_folder_id TEXT,
+        journal_folder_id TEXT,
+        manifest_file_id TEXT,
+        schema_file_id TEXT,
+        latest_snapshot_file_id TEXT,
+        latest_snapshot_filename TEXT,
+        latest_snapshot_version INTEGER NOT NULL DEFAULT 0,
+        latest_snapshot_sha256 TEXT,
+        latest_snapshot_codec TEXT,
+        latest_record_count INTEGER NOT NULL DEFAULT 0,
+        previous_snapshots_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+        journal_file_id TEXT,
+        last_synced_seq BIGINT NOT NULL DEFAULT 0,
+        schema_version INTEGER NOT NULL DEFAULT 1,
+        sync_status TEXT NOT NULL DEFAULT 'pending',
+        attempt_count INTEGER NOT NULL DEFAULT 0,
+        next_retry_at TIMESTAMPTZ,
+        last_error TEXT,
+        last_verified_at TIMESTAMPTZ,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (workspace_id, owner_uid, collection_name)
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_ws_drive_col_sync_status
+        ON workspace_drive_collection_sync (workspace_id, sync_status)`,
+    ],
+  },
+  {
+    version: 7,
+    name: '007_stage2_sync_leases_and_other_folders',
+    statements: [
+      `ALTER TABLE sync_operations
+        ADD COLUMN IF NOT EXISTS drive_sync_started_at TIMESTAMPTZ`,
+      `ALTER TABLE sync_operations
+        ADD COLUMN IF NOT EXISTS drive_sync_lease_expires_at TIMESTAMPTZ`,
+      `ALTER TABLE sync_operations
+        ADD COLUMN IF NOT EXISTS drive_sync_lease_owner TEXT`,
+      `CREATE INDEX IF NOT EXISTS idx_sync_ops_drive_lease
+        ON sync_operations (workspace_id, drive_sync_status, drive_sync_lease_expires_at)`,
+      `ALTER TABLE workspace_member_drive_folders
+        ADD COLUMN IF NOT EXISTS other_collections_folder_id TEXT`,
+    ],
+  },
 ];
 
 export async function runPostgresSyncMigrations(
@@ -424,6 +495,7 @@ export const REQUIRED_SYNC_TABLES = [
   'workspace_member_drive_folders',
   'workspace_shared_drive_folders',
   'workspace_drive_files',
+  'workspace_drive_collection_sync',
   'oauth_pending_states',
 ] as const;
 

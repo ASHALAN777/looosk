@@ -73,6 +73,11 @@ export interface WorkspaceDriveProvisionerOptions {
   fetchImpl?: typeof fetch;
   /** Optional distributed lock wrapper (e.g. Redis lock) to serialize across replicas. */
   withDistributedLock?: <T>(key: string, fn: () => Promise<T>) => Promise<T>;
+  /** Optional PostgreSQL advisory lock wrapper used directly or as Redis outage fallback. */
+  withPgAdvisoryLock?: <T>(
+    key: string,
+    fn: () => Promise<T>
+  ) => Promise<{ acquired: boolean; result?: T }>;
 }
 
 function escapeDriveQueryValue(val: string): string {
@@ -175,10 +180,68 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
         }
       }
     };
+
+    const pgLockFn =
+      options.withPgAdvisoryLock ??
+      (typeof (repository as { withAdvisoryLock?: unknown }).withAdvisoryLock === 'function'
+        ? <R>(lockKey: string, work: () => Promise<R>) => repository.withAdvisoryLock(lockKey, work)
+        : null);
+
+    const executePgGuarded = async (): Promise<T> => {
+      if (!pgLockFn) {
+        return executeLocal();
+      }
+      let pgOutcome: { acquired: boolean; result?: T };
+      let enteredWork = false;
+      try {
+        pgOutcome = await pgLockFn(key, () => {
+          enteredWork = true;
+          return executeLocal();
+        });
+      } catch (err) {
+        if (!enteredWork) {
+          throw new WorkspaceDriveAccessError(
+            503,
+            'POSTGRES_LOCK_UNAVAILABLE',
+            'PostgreSQL advisory lock is required and currently unavailable for Drive provisioning.'
+          );
+        }
+        throw err;
+      }
+      if (!pgOutcome.acquired) {
+        throw new WorkspaceDriveAccessError(
+          409,
+          'DRIVE_PROVISION_LOCK_BUSY',
+          'Another provisioning operation is already in progress for this workspace. Please retry shortly.'
+        );
+      }
+      return pgOutcome.result as T;
+    };
+
     if (options.withDistributedLock) {
-      return options.withDistributedLock(key, executeLocal);
+      let enteredDistributedCallback = false;
+      try {
+        return await options.withDistributedLock(key, () => {
+          enteredDistributedCallback = true;
+          return executePgGuarded();
+        });
+      } catch (err) {
+        const code =
+          err && typeof err === 'object' && 'code' in err
+            ? String((err as { code?: unknown }).code)
+            : '';
+        if (enteredDistributedCallback || code === 'DRIVE_PROVISION_LOCK_BUSY') {
+          throw err;
+        }
+        console.warn(
+          '[drive] Redis provisioning lock unavailable; falling back to PostgreSQL advisory lock:',
+          err instanceof Error ? err.message : String(err)
+        );
+        return executePgGuarded();
+      }
     }
-    return executeLocal();
+
+    return executePgGuarded();
   };
 
   const driveGetNodeById = async (
@@ -523,141 +586,166 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
         const existingShared = await repository.getSharedFolders(params.workspaceId);
         const reusedExistingWorkspaceRoot = Boolean(existingConn?.workspaceRootFolderId);
 
-        await params.onCheckpoint?.('verify_workspace_root');
-        const veyloRoot = await ensureCanonicalFolder({
-          accessToken: params.accessToken,
-          storedFolderId: existingConn?.rootFolderId,
-          displayName: WORKSPACE_ROOT_PARENT_NAME,
-          appProps: {
-            veyloScope: 'veylo_global_root',
-            veyloNodeKey: 'veylo_root',
-          },
-          nodeLabel: 'Veylo root',
-        });
-
-        const wsRoot = await ensureCanonicalFolder({
-          accessToken: params.accessToken,
-          storedFolderId: existingConn?.workspaceRootFolderId,
-          displayName: `Workspace_${safeIdSegment(params.workspaceId)}`,
-          expectedParentId: veyloRoot.id,
-          appProps: {
-            veyloWorkspaceId: params.workspaceId,
-            veyloNodeKey: `workspace:${params.workspaceId}`,
-          },
-          nodeLabel: `Workspace_${params.workspaceId}`,
-        });
-
-        await params.onCheckpoint?.('resolve_members_container');
-        const membersContainer = await ensureCanonicalFolder({
-          accessToken: params.accessToken,
-          storedFolderId: existingConn?.membersFolderId,
-          displayName: MEMBERS_CONTAINER_NAME,
-          expectedParentId: wsRoot.id,
-          appProps: {
-            veyloWorkspaceId: params.workspaceId,
-            veyloNodeKey: `workspace:${params.workspaceId}:members`,
-          },
-          nodeLabel: `Workspace_${params.workspaceId}/Members`,
-        });
-
-        // Persist workspace-level container IDs early (still 'provisioning' — NOT 'ready' yet)
-        // so partial retries always reuse canonical IDs.
-        await repository.upsertConnection({
-          workspaceId: params.workspaceId,
-          googleAccountId: params.googleAccountId ?? existingConn?.googleAccountId ?? null,
-          rootFolderId: veyloRoot.id,
-          workspaceRootFolderId: wsRoot.id,
-          membersFolderId: membersContainer.id,
-          connectionStatus: 'provisioning',
-          encryptedRefreshTokenReference:
-            params.encryptedRefreshTokenReference ??
-            existingConn?.encryptedRefreshTokenReference ??
-            null,
-          connectedByUserId: params.adminUid,
-          lastError: null,
-          connectedAt: existingConn?.connectedAt ?? new Date(),
-        });
-
-        await params.onCheckpoint?.('resolve_shared_folders');
-        const sharedRoot = await ensureCanonicalFolder({
-          accessToken: params.accessToken,
-          storedFolderId: existingShared?.sharedRootFolderId,
-          displayName: WORKSPACE_SHARED_CONTAINER_NAME,
-          expectedParentId: wsRoot.id,
-          appProps: {
-            veyloWorkspaceId: params.workspaceId,
-            veyloNodeKey: `workspace:${params.workspaceId}:shared`,
-          },
-          nodeLabel: `Workspace_${params.workspaceId}/WorkspaceShared`,
-        });
-
-        const sharedSubIds: Record<'shared_files' | 'shared_documents', string> = {
-          shared_files: '',
-          shared_documents: '',
-        };
-        for (const spec of SHARED_SUBFOLDER_SPECS) {
-          const priorId =
-            spec.kind === 'shared_files'
-              ? existingShared?.sharedFilesFolderId
-              : existingShared?.sharedDocumentsFolderId;
-          const ensured = await ensureCanonicalFolder({
+        try {
+          await params.onCheckpoint?.('verify_workspace_root');
+          const veyloRoot = await ensureCanonicalFolder({
             accessToken: params.accessToken,
-            storedFolderId: priorId,
-            displayName: spec.folderName,
-            expectedParentId: sharedRoot.id,
+            storedFolderId: existingConn?.rootFolderId,
+            displayName: WORKSPACE_ROOT_PARENT_NAME,
+            appProps: {
+              veyloScope: 'veylo_global_root',
+              veyloNodeKey: 'veylo_root',
+            },
+            nodeLabel: 'Veylo root',
+          });
+
+          const wsRoot = await ensureCanonicalFolder({
+            accessToken: params.accessToken,
+            storedFolderId: existingConn?.workspaceRootFolderId,
+            displayName: `Workspace_${safeIdSegment(params.workspaceId)}`,
+            expectedParentId: veyloRoot.id,
             appProps: {
               veyloWorkspaceId: params.workspaceId,
-              veyloNodeKey: `workspace:${params.workspaceId}:shared:${spec.kind}`,
-              veyloSubfolder: spec.kind,
+              veyloNodeKey: `workspace:${params.workspaceId}`,
             },
-            nodeLabel: `Workspace_${params.workspaceId}/WorkspaceShared/${spec.folderName}`,
+            nodeLabel: `Workspace_${params.workspaceId}`,
           });
-          sharedSubIds[spec.kind] = ensured.id;
+
+          await params.onCheckpoint?.('resolve_members_container');
+          const membersContainer = await ensureCanonicalFolder({
+            accessToken: params.accessToken,
+            storedFolderId: existingConn?.membersFolderId,
+            displayName: MEMBERS_CONTAINER_NAME,
+            expectedParentId: wsRoot.id,
+            appProps: {
+              veyloWorkspaceId: params.workspaceId,
+              veyloNodeKey: `workspace:${params.workspaceId}:members`,
+            },
+            nodeLabel: `Workspace_${params.workspaceId}/Members`,
+          });
+
+          // Persist workspace-level container IDs early (still 'provisioning' — NOT 'ready' yet)
+          // so partial retries always reuse canonical IDs.
+          await repository.upsertConnection({
+            workspaceId: params.workspaceId,
+            googleAccountId: params.googleAccountId ?? existingConn?.googleAccountId ?? null,
+            rootFolderId: veyloRoot.id,
+            workspaceRootFolderId: wsRoot.id,
+            membersFolderId: membersContainer.id,
+            connectionStatus: 'provisioning',
+            encryptedRefreshTokenReference:
+              params.encryptedRefreshTokenReference ??
+              existingConn?.encryptedRefreshTokenReference ??
+              null,
+            connectedByUserId: params.adminUid,
+            lastError: null,
+            connectedAt: existingConn?.connectedAt ?? new Date(),
+          });
+
+          await params.onCheckpoint?.('resolve_shared_folders');
+          const sharedRoot = await ensureCanonicalFolder({
+            accessToken: params.accessToken,
+            storedFolderId: existingShared?.sharedRootFolderId,
+            displayName: WORKSPACE_SHARED_CONTAINER_NAME,
+            expectedParentId: wsRoot.id,
+            appProps: {
+              veyloWorkspaceId: params.workspaceId,
+              veyloNodeKey: `workspace:${params.workspaceId}:shared`,
+            },
+            nodeLabel: `Workspace_${params.workspaceId}/WorkspaceShared`,
+          });
+
+          const sharedSubIds: Record<'shared_files' | 'shared_documents', string> = {
+            shared_files: '',
+            shared_documents: '',
+          };
+          for (const spec of SHARED_SUBFOLDER_SPECS) {
+            const priorId =
+              spec.kind === 'shared_files'
+                ? existingShared?.sharedFilesFolderId
+                : existingShared?.sharedDocumentsFolderId;
+            const ensured = await ensureCanonicalFolder({
+              accessToken: params.accessToken,
+              storedFolderId: priorId,
+              displayName: spec.folderName,
+              expectedParentId: sharedRoot.id,
+              appProps: {
+                veyloWorkspaceId: params.workspaceId,
+                veyloNodeKey: `workspace:${params.workspaceId}:shared:${spec.kind}`,
+                veyloSubfolder: spec.kind,
+              },
+              nodeLabel: `Workspace_${params.workspaceId}/WorkspaceShared/${spec.folderName}`,
+            });
+            sharedSubIds[spec.kind] = ensured.id;
+          }
+
+          const savedShared = await repository.upsertSharedFolders({
+            workspaceId: params.workspaceId,
+            sharedRootFolderId: sharedRoot.id,
+            sharedFilesFolderId: sharedSubIds.shared_files,
+            sharedDocumentsFolderId: sharedSubIds.shared_documents,
+            verifiedAt: new Date(),
+          });
+
+          const adminFolder = await provisionMemberTreeUnlocked({
+            workspaceId: params.workspaceId,
+            membersFolderId: membersContainer.id,
+            userId: params.adminUid,
+            role: 'company_admin',
+            membershipId: params.membershipId,
+            accessToken: params.accessToken,
+            onCheckpoint: params.onCheckpoint,
+          });
+
+          // Mark connection ready ONLY after root, workspace root, Members, WorkspaceShared, and Admin folder are all verified & persisted.
+          const finalConn = await repository.upsertConnection({
+            workspaceId: params.workspaceId,
+            googleAccountId: params.googleAccountId ?? existingConn?.googleAccountId ?? null,
+            rootFolderId: veyloRoot.id,
+            workspaceRootFolderId: wsRoot.id,
+            membersFolderId: membersContainer.id,
+            connectionStatus: 'ready',
+            encryptedRefreshTokenReference:
+              params.encryptedRefreshTokenReference ??
+              existingConn?.encryptedRefreshTokenReference ??
+              null,
+            connectedByUserId: params.adminUid,
+            lastError: null,
+            connectedAt: existingConn?.connectedAt ?? new Date(),
+            verifiedAt: new Date(),
+          });
+
+          await params.onCheckpoint?.('completed');
+          return {
+            connection: finalConn,
+            sharedFolders: savedShared,
+            adminFolder,
+            reusedExistingWorkspaceRoot,
+          };
+        } catch (err) {
+          const isAuthFailure =
+            err instanceof WorkspaceDriveAccessError &&
+            (err.status === 401 || err.code === 'DRIVE_RECONNECT_REQUIRED');
+          const message = err instanceof Error ? err.message : String(err);
+          await repository
+            .upsertConnection({
+              workspaceId: params.workspaceId,
+              googleAccountId: params.googleAccountId ?? existingConn?.googleAccountId ?? null,
+              rootFolderId: existingConn?.rootFolderId ?? null,
+              workspaceRootFolderId: existingConn?.workspaceRootFolderId ?? null,
+              membersFolderId: existingConn?.membersFolderId ?? null,
+              connectionStatus: isAuthFailure ? 'needs_reconnect' : 'provisioning_failed',
+              encryptedRefreshTokenReference:
+                params.encryptedRefreshTokenReference ??
+                existingConn?.encryptedRefreshTokenReference ??
+                null,
+              connectedByUserId: params.adminUid,
+              lastError: message.slice(0, 500),
+              connectedAt: existingConn?.connectedAt ?? null,
+            })
+            .catch(() => undefined);
+          throw err;
         }
-
-        const savedShared = await repository.upsertSharedFolders({
-          workspaceId: params.workspaceId,
-          sharedRootFolderId: sharedRoot.id,
-          sharedFilesFolderId: sharedSubIds.shared_files,
-          sharedDocumentsFolderId: sharedSubIds.shared_documents,
-          verifiedAt: new Date(),
-        });
-
-        const adminFolder = await provisionMemberTreeUnlocked({
-          workspaceId: params.workspaceId,
-          membersFolderId: membersContainer.id,
-          userId: params.adminUid,
-          role: 'company_admin',
-          membershipId: params.membershipId,
-          accessToken: params.accessToken,
-          onCheckpoint: params.onCheckpoint,
-        });
-
-        // Mark connection ready ONLY after root, workspace root, Members, WorkspaceShared, and Admin folder are all verified & persisted.
-        const finalConn = await repository.upsertConnection({
-          workspaceId: params.workspaceId,
-          googleAccountId: params.googleAccountId ?? existingConn?.googleAccountId ?? null,
-          rootFolderId: veyloRoot.id,
-          workspaceRootFolderId: wsRoot.id,
-          membersFolderId: membersContainer.id,
-          connectionStatus: 'ready',
-          encryptedRefreshTokenReference:
-            params.encryptedRefreshTokenReference ??
-            existingConn?.encryptedRefreshTokenReference ??
-            null,
-          connectedByUserId: params.adminUid,
-          lastError: null,
-          connectedAt: existingConn?.connectedAt ?? new Date(),
-          verifiedAt: new Date(),
-        });
-
-        await params.onCheckpoint?.('completed');
-        return {
-          connection: finalConn,
-          sharedFolders: savedShared,
-          adminFolder,
-          reusedExistingWorkspaceRoot,
-        };
       });
     },
 
@@ -907,6 +995,7 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
       bytes: Uint8Array;
       sourceCategory?: string;
       allowShared?: boolean;
+      uploadOperationId?: string;
       accessToken: string;
     }): Promise<WorkspaceDriveFileRecord> {
       const cleanName = sanitizeUploadFilename(params.filename);
@@ -918,6 +1007,39 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
       });
 
       const sha256Checksum = crypto.createHash('sha256').update(params.bytes).digest('hex');
+
+      // Idempotent retry deduplication: check if identical file already exists in this folder
+      const existingMatch = await repository.findMatchingDriveFile({
+        workspaceId: params.workspaceId,
+        ownerUid: params.authenticatedUserId,
+        parentFolderId: target.folderId,
+        originalFilename: cleanName,
+        sha256Checksum,
+      });
+
+      if (existingMatch) {
+        try {
+          const checkResp = await fetchImpl(
+            `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(existingMatch.driveFileId)}?fields=id,trashed`,
+            {
+              method: 'GET',
+              headers: { Authorization: `Bearer ${params.accessToken}` },
+            }
+          );
+          if (checkResp.ok) {
+            const checkNode = (await checkResp.json()) as { id?: string; trashed?: boolean };
+            if (checkNode?.id && !checkNode.trashed) {
+              return {
+                ...existingMatch,
+                deduplicated: true,
+              };
+            }
+          }
+        } catch {
+          // If check fails or remote file was deleted, re-upload
+        }
+      }
+
       const boundary = `veylo_${crypto.randomBytes(12).toString('hex')}`;
       const metadata = JSON.stringify({
         name: cleanName,
@@ -927,6 +1049,7 @@ export function createWorkspaceDriveProvisioner(options: WorkspaceDriveProvision
           veyloOwnerUid: params.authenticatedUserId,
           veyloSubfolder: params.subfolder,
           veyloSha256: sha256Checksum,
+          ...(params.uploadOperationId ? { veyloUploadOpId: params.uploadOperationId } : {}),
         },
       });
       const mimeType = params.contentType || 'application/octet-stream';

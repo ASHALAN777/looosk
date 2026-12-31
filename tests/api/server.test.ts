@@ -636,6 +636,7 @@ describe('Express API Security, Rate Limiting & Validation', () => {
 
     let refreshCallCount = 0;
     let simulateRevoked = false;
+    const mockFolders = new Map<string, { id: string; name: string; parents?: string[] }>();
     const app = await createApp({
       enableVite: false,
       appBaseUrl: 'https://crm.kestrel.example.com',
@@ -687,6 +688,54 @@ describe('Express API Security, Rate Limiting & Validation', () => {
             { status: 200, headers: { 'Content-Type': 'application/json' } }
           );
         }
+        if (
+          url.includes('/drive/v3/files/') &&
+          !url.includes('?q=') &&
+          (init?.method || 'GET').toUpperCase() === 'GET'
+        ) {
+          const nodeId = decodeURIComponent(url.split('/drive/v3/files/')[1].split('?')[0]);
+          const found = mockFolders.get(nodeId);
+          if (!found) {
+            return new Response(JSON.stringify({ error: { code: 404, message: 'Not Found' } }), {
+              status: 404,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          return new Response(
+            JSON.stringify({
+              id: found.id,
+              name: found.name,
+              mimeType: 'application/vnd.google-apps.folder',
+              trashed: false,
+              ...(found.parents ? { parents: found.parents } : {}),
+              owners: [{ emailAddress: 'drive-owner@acme.test', me: true }],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (url.includes('/drive/v3/files') && (init?.method || 'GET').toUpperCase() === 'GET') {
+          return new Response(JSON.stringify({ files: [] }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url.includes('/drive/v3/files') && (init?.method || 'GET').toUpperCase() === 'POST') {
+          const parsedBody = body ? (JSON.parse(body) as { name?: string; parents?: string[] }) : {};
+          const folderName = parsedBody.name || 'Folder';
+          const id = `gd-folder-${String(folderName).toLowerCase().replace(/[^a-z0-9]+/g, '-')}`;
+          mockFolders.set(id, { id, name: folderName, parents: parsedBody.parents });
+          return new Response(
+            JSON.stringify({
+              id,
+              name: folderName,
+              mimeType: 'application/vnd.google-apps.folder',
+              trashed: false,
+              ...(parsedBody.parents ? { parents: parsedBody.parents } : {}),
+              owners: [{ emailAddress: 'drive-owner@acme.test', me: true }],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
         return new Response('{}', { status: 404 });
       },
     });
@@ -708,7 +757,8 @@ describe('Express API Security, Rate Limiting & Validation', () => {
       .query({ code: 'gd-auth-code', state })
       .expect(200);
     expect(cbRes.text).toContain('VEYLO_OAUTH_SUCCESS');
-    expect(cbRes.text).toContain('gd-initial-access-1');
+    expect(cbRes.text).not.toContain('gd-initial-access-1');
+    expect(cbRes.text).not.toContain('gd-refresh-secret-1');
     expect(cbRes.text).toContain('drive-owner@acme.test');
 
     // Silent token refresh succeeds without popup

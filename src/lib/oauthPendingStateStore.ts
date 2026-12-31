@@ -213,7 +213,8 @@ export function createWorkspaceDistributedLockRunner(params: {
 }) {
   const ttlMs = Math.max(5_000, params.ttlMs ?? 30_000);
   const waitTimeoutMs = Math.max(1_000, params.waitTimeoutMs ?? 12_000);
-  const pollIntervalMs = Math.max(25, params.pollIntervalMs ?? 75);
+  const initialPollIntervalMs = Math.max(25, params.pollIntervalMs ?? 250);
+  const maxPollIntervalMs = Math.max(initialPollIntervalMs, 1_500);
 
   return async function withDistributedLock<T>(
     key: string,
@@ -223,11 +224,19 @@ export function createWorkspaceDistributedLockRunner(params: {
     const token = crypto.randomBytes(24).toString('hex');
     const deadline = Date.now() + waitTimeoutMs;
     let acquired = false;
+    let attempt = 0;
 
     while (Date.now() < deadline) {
       acquired = await params.lockBackend.setNxPx(safeKey, token, ttlMs);
       if (acquired) break;
-      await new Promise((r) => setTimeout(r, pollIntervalMs));
+      const baseDelay = Math.min(maxPollIntervalMs, initialPollIntervalMs * Math.pow(2, attempt));
+      const jitter = Math.floor(Math.random() * Math.min(100, Math.max(10, baseDelay * 0.25)));
+      const remainingMs = Math.max(0, deadline - Date.now());
+      const sleepMs = Math.min(remainingMs, baseDelay + jitter);
+      attempt += 1;
+      if (sleepMs > 0) {
+        await new Promise((r) => setTimeout(r, sleepMs));
+      }
     }
 
     if (!acquired) {

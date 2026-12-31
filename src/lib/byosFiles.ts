@@ -104,6 +104,41 @@ export function isByosProviderConnected(
   return provider.isConnected();
 }
 
+const workspaceStageCache = new Map<string, 1 | 2>();
+
+export function setWorkspaceByosStage(workspaceId: string, stage: 1 | 2): void {
+  const wsId = extractCanonicalWorkspaceId(workspaceId) || workspaceId;
+  if (wsId) {
+    workspaceStageCache.set(wsId, stage);
+  }
+}
+
+export function getWorkspaceByosStage(workspaceId?: string): 1 | 2 | null {
+  const wsId = extractCanonicalWorkspaceId(workspaceId) || workspaceId;
+  return wsId ? workspaceStageCache.get(wsId) ?? null : null;
+}
+
+export async function resolveWorkspaceByosStage(workspaceId?: string): Promise<1 | 2> {
+  const wsId = extractCanonicalWorkspaceId(workspaceId) || workspaceId;
+  if (!wsId) return 1;
+  const cached = workspaceStageCache.get(wsId);
+  if (cached) return cached;
+  try {
+    const authHeaders = await getAuthRequestHeaders();
+    if (!authHeaders.Authorization) return 1;
+    const resp = await fetch(`/api/byos/${encodeURIComponent(wsId)}/status`, { headers: authHeaders });
+    if (resp.ok) {
+      const data = (await resp.json()) as { byosStage?: 1 | 2; driveProvisioning?: unknown };
+      const stage: 1 | 2 = data.byosStage === 2 || Boolean(data.driveProvisioning) ? 2 : 1;
+      workspaceStageCache.set(wsId, stage);
+      return stage;
+    }
+  } catch {
+    // Default to 1 on network error
+  }
+  return 1;
+}
+
 export async function resolveByosConnectionState(params: {
   activeProviderId: StorageProviderId;
   workspaceId?: string;
@@ -363,6 +398,10 @@ export async function uploadCrmAttachment(params: {
     Boolean(canonicalWsId) &&
     !params.preferDirectProvider
   ) {
+    const stage: 1 | 2 =
+      (params as { byosStage?: 1 | 2 }).byosStage ??
+      (await resolveWorkspaceByosStage(canonicalWsId));
+
     const uploadHeaders: Record<string, string> = {
       ...authHeaders,
       'Content-Type': 'application/octet-stream',
@@ -373,9 +412,16 @@ export async function uploadCrmAttachment(params: {
       'x-linked-entity-type': entityType,
       ...(entityId ? { 'x-linked-entity-id': entityId } : {}),
       ...(entityName ? { 'x-linked-entity-name': encodeURIComponent(entityName) } : {}),
+      ...(params.uploadOperationId ? { 'x-upload-operation-id': params.uploadOperationId } : {}),
     };
+
+    const targetUrl =
+      stage === 2
+        ? `/api/byos/${encodeURIComponent(canonicalWsId!)}/drive/upload?subfolder=attachments&category=${encodeURIComponent(params.sourceCategory || 'attachment')}`
+        : `/api/workspaces/${encodeURIComponent(canonicalWsId!)}/byos/files/upload`;
+
     const res = await uploadViaXhrOrFetch({
-      url: `/api/workspaces/${encodeURIComponent(canonicalWsId!)}/byos/files/upload`,
+      url: targetUrl,
       file: params.file,
       headers: uploadHeaders,
       onProgress: params.onProgress,
@@ -671,10 +717,17 @@ export async function fetchCrmFileBlob(
     const authHeaders = await getAuthRequestHeaders();
     const canonicalWsId = extractCanonicalWorkspaceId(workspaceId);
     if (authHeaders.Authorization && canonicalWsId) {
-      const resp = await fetch(
-        `/api/workspaces/${encodeURIComponent(canonicalWsId)}/byos/files/${encodeURIComponent(link.id)}/content`,
-        { headers: authHeaders }
-      );
+      const stage =
+        link.byosStage ??
+        ((typeof optionsOrWorkspaceId === 'object' && (optionsOrWorkspaceId as { byosStage?: 1 | 2 }).byosStage) ||
+        (await resolveWorkspaceByosStage(canonicalWsId)));
+
+      const downloadUrl =
+        stage === 2
+          ? `/api/byos/${encodeURIComponent(canonicalWsId)}/drive/files/${encodeURIComponent(link.externalId || link.id)}/download`
+          : `/api/workspaces/${encodeURIComponent(canonicalWsId)}/byos/files/${encodeURIComponent(link.id)}/content`;
+
+      const resp = await fetch(downloadUrl, { headers: authHeaders });
       if (!resp.ok) {
         const errJson = (await resp.json().catch(() => ({}))) as { code?: string; error?: string };
         throw new ByosAttachmentError(
@@ -733,20 +786,26 @@ export async function relinkCrmAttachmentRemote(params: {
   if (!headers.Authorization || !canonicalWsId) {
     return { manifestVersionToken: null };
   }
-  const resp = await fetch(
-    `/api/workspaces/${encodeURIComponent(canonicalWsId)}/byos/files/${encodeURIComponent(params.attachmentId)}`,
-    {
-      method: 'PATCH',
-      headers,
-      body: JSON.stringify({
-        ...(params.linkedEntityType ? { linkedEntityType: params.linkedEntityType } : {}),
-        ...(params.linkedEntityId !== undefined ? { linkedEntityId: params.linkedEntityId } : {}),
-        ...(params.linkedEntityName !== undefined ? { linkedEntityName: params.linkedEntityName } : {}),
-        ...(params.ownerId !== undefined ? { ownerId: params.ownerId } : {}),
-        ...(params.ownerName !== undefined ? { ownerName: params.ownerName } : {}),
-      }),
-    }
-  );
+  const stage =
+    (params as { byosStage?: 1 | 2 }).byosStage ??
+    (await resolveWorkspaceByosStage(canonicalWsId));
+
+  const relinkUrl =
+    stage === 2
+      ? `/api/byos/${encodeURIComponent(canonicalWsId)}/drive/files/${encodeURIComponent(params.attachmentId)}`
+      : `/api/workspaces/${encodeURIComponent(canonicalWsId)}/byos/files/${encodeURIComponent(params.attachmentId)}`;
+
+  const resp = await fetch(relinkUrl, {
+    method: 'PATCH',
+    headers,
+    body: JSON.stringify({
+      ...(params.linkedEntityType ? { linkedEntityType: params.linkedEntityType } : {}),
+      ...(params.linkedEntityId !== undefined ? { linkedEntityId: params.linkedEntityId } : {}),
+      ...(params.linkedEntityName !== undefined ? { linkedEntityName: params.linkedEntityName } : {}),
+      ...(params.ownerId !== undefined ? { ownerId: params.ownerId } : {}),
+      ...(params.ownerName !== undefined ? { ownerName: params.ownerName } : {}),
+    }),
+  });
   const json = (await resp.json().catch(() => ({}))) as {
     code?: string;
     error?: string;
@@ -803,13 +862,20 @@ export async function deleteCrmFileRemote(
   const authHeaders = await getAuthRequestHeaders();
   const canonicalWsId = extractCanonicalWorkspaceId(workspaceId);
   if (authHeaders.Authorization && canonicalWsId) {
-    const resp = await fetch(
-      `/api/workspaces/${encodeURIComponent(canonicalWsId)}/byos/files/${encodeURIComponent(link.id)}`,
-      {
-        method: 'DELETE',
-        headers: authHeaders,
-      }
-    );
+    const stage =
+      link.byosStage ??
+      ((typeof optionsOrWorkspaceId === 'object' && (optionsOrWorkspaceId as { byosStage?: 1 | 2 }).byosStage) ||
+      (await resolveWorkspaceByosStage(canonicalWsId)));
+
+    const deleteUrl =
+      stage === 2
+        ? `/api/byos/${encodeURIComponent(canonicalWsId)}/drive/files/${encodeURIComponent(link.externalId || link.id)}`
+        : `/api/workspaces/${encodeURIComponent(canonicalWsId)}/byos/files/${encodeURIComponent(link.id)}`;
+
+    const resp = await fetch(deleteUrl, {
+      method: 'DELETE',
+      headers: authHeaders,
+    });
     const json = (await resp.json().catch(() => ({}))) as {
       code?: string;
       error?: string;
@@ -857,14 +923,21 @@ export async function syncRemoteByosFiles(params: {
     const authHeaders = await getAuthRequestHeaders();
     const canonicalWsId = extractCanonicalWorkspaceId(params.workspaceId);
     if (authHeaders.Authorization && canonicalWsId) {
-      const resp = await fetch(
-        `/api/workspaces/${encodeURIComponent(canonicalWsId)}/byos/files`,
-        { headers: authHeaders }
-      );
+      const stage =
+        (params as { byosStage?: 1 | 2 }).byosStage ??
+        (await resolveWorkspaceByosStage(canonicalWsId));
+
+      const listUrl =
+        stage === 2
+          ? `/api/byos/${encodeURIComponent(canonicalWsId)}/drive/files?includeShared=true`
+          : `/api/workspaces/${encodeURIComponent(canonicalWsId)}/byos/files`;
+
+      const resp = await fetch(listUrl, { headers: authHeaders });
       if (resp.ok) {
-        const json = (await resp.json()) as { files?: CrmFileLink[] };
-        if (Array.isArray(json.files)) {
-          return json.files;
+        const json = (await resp.json()) as { files?: CrmFileLink[]; fileLinks?: CrmFileLink[] };
+        const links = json.fileLinks || json.files;
+        if (Array.isArray(links)) {
+          return links;
         }
       }
     }

@@ -14,7 +14,14 @@ import type {
   GoogleByosTokenStore,
   StoredGoogleByosToken,
 } from '../../src/lib/googleByosTokens';
-import { createFullServerCloudByosTransport } from '../../src/lib/serverByosBroker';
+import {
+  createDriveFolderRegistry,
+  createInMemoryFolderRegistryBackend,
+} from '../../src/lib/driveFolderRegistry';
+import {
+  createFullServerCloudByosTransport,
+  createServerByosBroker,
+} from '../../src/lib/serverByosBroker';
 import { createInMemoryHandoverStoreForTests } from '../../src/lib/handoverPersistence.ts';
 import { TeamHubService } from '../../src/lib/teamHubService.ts';
 import type { WorkspaceBackupSnapshot } from '../../src/types/crm';
@@ -318,8 +325,19 @@ describe('P0 Security & Remediation Regressions', () => {
       provider: 'google-drive',
       accessToken: 'acc_tok',
       fetchImpl: fetchMock,
+      hierarchyMode: 'legacy_three_level',
     });
     await savePartitionedWorkspace(transport, snapshot, { workspaceId: 'ws_p0' });
+
+    const tokenStore = makeMemoryTokenStore();
+    const backend = createInMemoryFolderRegistryBackend();
+    const folderRegistry = createDriveFolderRegistry({ backend });
+    const initial = await folderRegistry.getRecord('ws_p0');
+    await backend.set({
+      ...initial,
+      hierarchyMode: 'legacy_three_level',
+      connectionStatus: 'connected',
+    });
 
     const app = await createApp({
       enableVite: false,
@@ -361,7 +379,12 @@ describe('P0 Security & Remediation Regressions', () => {
           return { ok: true, status: 200, data: { documents: [] } };
         },
       },
-      googleByosTokenStore: makeMemoryTokenStore(),
+      googleByosTokenStore: tokenStore,
+      byosBroker: createServerByosBroker({
+        tokenStore,
+        oauthFetch: fetchMock,
+        folderRegistry,
+      }),
       oauthFetch: fetchMock,
     });
 

@@ -18,6 +18,13 @@ export interface RedisComponentCounts {
   lastCommandAtMs: number | null;
 }
 
+export interface RedisErrorEntry {
+  component: RedisTelemetryComponent;
+  message: string;
+  atIso: string;
+  count: number;
+}
+
 export interface RedisTelemetrySnapshot {
   startedAtIso: string;
   uptimeSeconds: number;
@@ -27,6 +34,7 @@ export interface RedisTelemetrySnapshot {
   estimatedRatePerMinute: number;
   byComponent: Record<RedisTelemetryComponent, RedisComponentCounts>;
   byCommand: Record<string, number>;
+  recentErrors: RedisErrorEntry[];
 }
 
 const COMPONENTS: RedisTelemetryComponent[] = [
@@ -86,6 +94,8 @@ export class RedisTelemetryTracker {
   private totalWrites = 0;
   private byComponent = makeEmptyByComponent();
   private byCommand = new Map<string, number>();
+  private recentErrors: RedisErrorEntry[] = [];
+  private lastErrorLogAtMs = new Map<string, number>();
 
   record(
     component: RedisTelemetryComponent,
@@ -126,6 +136,43 @@ export class RedisTelemetryTracker {
     }
   }
 
+  recordError(
+    component: RedisTelemetryComponent,
+    sanitizedMessage: string,
+    options?: { logPrefix?: string; throttleMs?: number }
+  ): boolean {
+    const cleanMsg = String(sanitizedMessage || 'Unknown Redis error').trim().slice(0, 200);
+    const now = Date.now();
+    const existing = this.recentErrors.find(
+      (e) => e.component === component && e.message === cleanMsg
+    );
+    if (existing) {
+      existing.count += 1;
+      existing.atIso = new Date(now).toISOString();
+    } else {
+      this.recentErrors.unshift({
+        component,
+        message: cleanMsg,
+        atIso: new Date(now).toISOString(),
+        count: 1,
+      });
+      if (this.recentErrors.length > 10) {
+        this.recentErrors.length = 10;
+      }
+    }
+    const throttleMs = options?.throttleMs ?? 60_000;
+    const logKey = `${component}:${cleanMsg}`;
+    const lastLogged = this.lastErrorLogAtMs.get(logKey) ?? 0;
+    if (now - lastLogged >= throttleMs) {
+      this.lastErrorLogAtMs.set(logKey, now);
+      if (options?.logPrefix && process.env.NODE_ENV !== 'test') {
+        console.error(`${options.logPrefix}: ${cleanMsg}`);
+      }
+      return true;
+    }
+    return false;
+  }
+
   getSnapshot(): RedisTelemetrySnapshot {
     const elapsedMs = Math.max(1000, Date.now() - this.startedAtMs);
     const byComponentCopy = {} as Record<RedisTelemetryComponent, RedisComponentCounts>;
@@ -146,6 +193,7 @@ export class RedisTelemetryTracker {
         Math.round((this.totalCommands / (elapsedMs / 60_000)) * 100) / 100,
       byComponent: byComponentCopy,
       byCommand: byCommandObj,
+      recentErrors: this.recentErrors.map((e) => ({ ...e })),
     };
   }
 
@@ -156,6 +204,8 @@ export class RedisTelemetryTracker {
     this.totalWrites = 0;
     this.byComponent = makeEmptyByComponent();
     this.byCommand.clear();
+    this.recentErrors = [];
+    this.lastErrorLogAtMs.clear();
   }
 }
 

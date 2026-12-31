@@ -540,7 +540,17 @@ export interface CloudArchiveEngineOptions {
   uploadConcurrency?: number;
   fullSnapshotCadence?: number;
   redisLock?: {
-    withLock<T>(key: string, fn: () => Promise<T>, ttlMs?: number): Promise<{ acquired: boolean; result?: T }>;
+    withLock<T>(
+      key: string,
+      fn: () => Promise<T>,
+      ttlMs?: number
+    ): Promise<{
+      acquired: boolean;
+      result?: T;
+      unavailable?: boolean;
+      errorReason?: 'busy' | 'connection_failed' | 'timeout' | 'unavailable';
+      errorMessage?: string;
+    }>;
   };
 }
 
@@ -635,16 +645,33 @@ export function createCloudArchiveEngine(options: CloudArchiveEngineOptions) {
     workspaceId: string,
     fn: () => Promise<T>
   ): Promise<{ acquired: boolean; result?: T }> => {
+    const pgKey = `sync_archive:${workspaceId}`;
     if (options.redisLock) {
-      const redisRes = await options.redisLock.withLock(
-        `veylo:sync:archive:${workspaceId}`,
-        () => options.executor.withAdvisoryLock(`sync_archive:${workspaceId}`, fn),
-        120_000
-      );
-      if (!redisRes.acquired) return { acquired: false };
+      let redisRes: {
+        acquired: boolean;
+        result?: { acquired: boolean; result?: T };
+        unavailable?: boolean;
+        errorReason?: 'busy' | 'connection_failed' | 'timeout' | 'unavailable';
+      };
+      try {
+        redisRes = await options.redisLock.withLock(
+          `veylo:sync:archive:${workspaceId}`,
+          () => options.executor.withAdvisoryLock(pgKey, fn),
+          120_000
+        );
+      } catch {
+        // Redis threw directly: safely fall back to PostgreSQL advisory lock
+        return options.executor.withAdvisoryLock(pgKey, fn);
+      }
+      if (!redisRes.acquired) {
+        if (redisRes.unavailable) {
+          return options.executor.withAdvisoryLock(pgKey, fn);
+        }
+        return { acquired: false };
+      }
       return redisRes.result ?? { acquired: false };
     }
-    return options.executor.withAdvisoryLock(`sync_archive:${workspaceId}`, fn);
+    return options.executor.withAdvisoryLock(pgKey, fn);
   };
 
   const executeWorkspaceArchival = async (
@@ -654,6 +681,18 @@ export function createCloudArchiveEngine(options: CloudArchiveEngineOptions) {
   ): Promise<CloudArchiveResult> => {
     const startedMs = nowMs();
     const lockRes = await runWithArchiveLock(workspaceId, async () => {
+      // Defensive Stage 2 protection: NEVER archive/compact/delete Stage 2 workspaces via Stage 1.
+      const isStage2 = await options.syncHub.isStage2Workspace(workspaceId);
+      if (isStage2) {
+        return {
+          archived: false,
+          reason: 'stage2_workspace_protected',
+          errorCode: 'stage2_workspace_protected',
+          errorMessage:
+            'This workspace uses Stage 2 Google Drive BYOS sync. Stage 1 archival and cleanup are disabled to protect operational records.',
+        } satisfies CloudArchiveResult;
+      }
+
       const conn = await options.cloudBroker.resolveActiveCloudConnection(workspaceId);
       if (!conn || conn.provider !== 'google-drive') {
         return {

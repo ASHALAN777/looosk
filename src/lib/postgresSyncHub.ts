@@ -712,6 +712,10 @@ export function createPostgresSyncHub(
                last_accepted_change_at = $4::timestamptz,
                dirty_since_at = COALESCE(dirty_since_at, $4::timestamptz),
                archive_due_at = $5::timestamptz,
+               drive_sync_status = CASE
+                 WHEN drive_sync_status IN ('syncing', 'needs_reconnect') THEN drive_sync_status
+                 ELSE 'pending'
+               END,
                updated_at = $4::timestamptz
            WHERE workspace_id = $1
            RETURNING *`,
@@ -1207,6 +1211,10 @@ export function createPostgresSyncHub(
                  last_accepted_change_at = $4::timestamptz,
                  dirty_since_at = COALESCE(dirty_since_at, $4::timestamptz),
                  archive_due_at = $5::timestamptz,
+                 drive_sync_status = CASE
+                   WHEN drive_sync_status IN ('syncing', 'needs_reconnect') THEN drive_sync_status
+                   ELSE 'pending'
+                 END,
                  updated_at = $4::timestamptz
              WHERE workspace_id = $1
              RETURNING *`,
@@ -1429,6 +1437,10 @@ export function createPostgresSyncHub(
                last_accepted_change_at = $4::timestamptz,
                dirty_since_at = COALESCE(dirty_since_at, $4::timestamptz),
                archive_due_at = $5::timestamptz,
+               drive_sync_status = CASE
+                 WHEN drive_sync_status IN ('syncing', 'needs_reconnect') THEN drive_sync_status
+                 ELSE 'pending'
+               END,
                updated_at = $4::timestamptz
            WHERE workspace_id = $1
            RETURNING *`,
@@ -1640,18 +1652,157 @@ export function createPostgresSyncHub(
       };
     },
 
+    async isStage2Workspace(workspaceId: string): Promise<boolean> {
+      const res = await executor.query<{ is_s2: boolean }>(
+        `SELECT (
+           EXISTS (
+             SELECT 1 FROM workspace_drive_connections c
+             WHERE c.workspace_id = $1
+               AND (
+                 c.connection_status IN ('ready', 'connected', 'provisioning', 'needs_reconnect', 'provisioning_failed')
+                 OR c.workspace_root_folder_id IS NOT NULL
+               )
+           )
+           OR EXISTS (
+             SELECT 1 FROM workspace_drive_collection_sync s
+             WHERE s.workspace_id = $1
+           )
+         ) AS is_s2`,
+        [workspaceId]
+      );
+      return Boolean(res.rows[0]?.is_s2);
+    },
+
+    async restoreMissingRecordFromDrive(params: {
+      workspaceId: string;
+      module: string;
+      recordId: string;
+      ownerUid: string;
+      revision: number;
+      data: Record<string, unknown>;
+      actorUid: string;
+      updatedAtIso?: string;
+      isDeleted?: boolean;
+      deletedAtIso?: string | null;
+    }): Promise<{ restored: boolean; seqNo?: number }> {
+      const nowIso = new Date(nowMs()).toISOString();
+      const targetRev = Math.max(1, Math.floor(Number(params.revision) || 1));
+      const opId = `drive_restore_${params.workspaceId}_${params.module}_${params.recordId}_r${targetRev}`;
+      const updatedIso = params.updatedAtIso || nowIso;
+
+      return executor.transaction(async (tx) => {
+        const wsState = await ensureWorkspaceStateTx(tx, params.workspaceId, true);
+        const existing = await tx.query<{ record_id: string }>(
+          `SELECT record_id FROM sync_records
+           WHERE workspace_id = $1 AND module = $2 AND record_id = $3
+           LIMIT 1`,
+          [params.workspaceId, params.module, params.recordId]
+        );
+        if (existing.rows.length > 0) {
+          return { restored: false };
+        }
+
+        const seqNo = wsState.nextSeqNo;
+        const fieldRevisions: Record<string, number> = {};
+        for (const k of Object.keys(params.data || {})) {
+          fieldRevisions[k] = targetRev;
+        }
+
+        await tx.query(
+          `INSERT INTO sync_operations (
+             workspace_id, operation_id, seq_no, actor_uid, actor_name,
+             module, record_id, op_type, base_revision, resulting_revision,
+             payload_json, changed_fields_json, schema_version,
+             client_created_at, server_received_at, idempotency_key, status,
+             drive_sync_status, drive_verified_at
+           ) VALUES (
+             $1, $2, $3, $4, 'Drive Reconcile',
+             $5, $6, $7, $8, $9,
+             $10::jsonb, $11::jsonb, $12,
+             $13::timestamptz, $14::timestamptz, $2, 'accepted',
+             'synced', $14::timestamptz
+           ) ON CONFLICT (workspace_id, operation_id) DO NOTHING`,
+          [
+            params.workspaceId,
+            opId,
+            seqNo,
+            params.actorUid,
+            params.module,
+            params.recordId,
+            params.isDeleted ? 'delete' : 'create',
+            Math.max(0, targetRev - 1),
+            targetRev,
+            JSON.stringify(params.data || {}),
+            JSON.stringify(Object.keys(params.data || {})),
+            SYNC_SCHEMA_VERSION,
+            updatedIso,
+            nowIso,
+          ]
+        );
+
+        await tx.query(
+          `INSERT INTO sync_records (
+             workspace_id, module, record_id, current_revision, owner_uid,
+             data_json, field_revisions_json, is_deleted, deleted_at,
+             last_seq_no, last_operation_id, updated_at
+           ) VALUES (
+             $1, $2, $3, $4, $5,
+             $6::jsonb, $7::jsonb, $8, $9::timestamptz,
+             $10, $11, $12::timestamptz
+           ) ON CONFLICT (workspace_id, module, record_id) DO NOTHING`,
+          [
+            params.workspaceId,
+            params.module,
+            params.recordId,
+            targetRev,
+            params.ownerUid || null,
+            JSON.stringify(params.data || {}),
+            JSON.stringify(fieldRevisions),
+            Boolean(params.isDeleted),
+            params.deletedAtIso ?? null,
+            seqNo,
+            opId,
+            updatedIso,
+          ]
+        );
+
+        await tx.query(
+          `UPDATE sync_workspace_state
+           SET next_seq_no = GREATEST(next_seq_no, $2 + 1),
+               last_accepted_seq_no = GREATEST(last_accepted_seq_no, $2),
+               updated_at = $3::timestamptz
+           WHERE workspace_id = $1`,
+          [params.workspaceId, seqNo, nowIso]
+        );
+
+        return { restored: true, seqNo };
+      });
+    },
+
     async listWorkspacesDueForArchival(limit = 25): Promise<string[]> {
       const nowEpoch = nowMs();
       const nowIso = new Date(nowEpoch).toISOString();
       const dirtyCutoffIso = new Date(nowEpoch - maxDirtyAgeMs).toISOString();
       const res = await executor.query<{ workspace_id: string }>(
-        `SELECT workspace_id FROM sync_workspace_state
+        `SELECT s.workspace_id FROM sync_workspace_state s
          WHERE (
-           (archive_due_at IS NOT NULL AND archive_due_at <= $1::timestamptz)
-           OR (dirty_since_at IS NOT NULL AND dirty_since_at <= $2::timestamptz)
+           (s.archive_due_at IS NOT NULL AND s.archive_due_at <= $1::timestamptz)
+           OR (s.dirty_since_at IS NOT NULL AND s.dirty_since_at <= $2::timestamptz)
          )
-         AND archival_status NOT IN ('archiving', 'verifying')
-         ORDER BY COALESCE(archive_due_at, dirty_since_at) ASC
+         AND s.archival_status NOT IN ('archiving', 'verifying')
+         AND NOT EXISTS (
+           SELECT 1 FROM workspace_drive_connections c
+           WHERE c.workspace_id = s.workspace_id
+             AND (
+               c.connection_status IN ('ready', 'connected', 'provisioning', 'needs_reconnect', 'provisioning_failed')
+               OR c.workspace_root_folder_id IS NOT NULL
+             )
+         )
+         AND NOT EXISTS (
+           SELECT 1 FROM workspace_drive_collection_sync cs
+           WHERE cs.workspace_id = s.workspace_id
+         )
+         ORDER BY COALESCE(s.archive_due_at, s.dirty_since_at) ASC
          LIMIT $3`,
         [nowIso, dirtyCutoffIso, Math.max(1, Math.min(100, limit))]
       );
@@ -1871,6 +2022,29 @@ export function createPostgresSyncHub(
       const nowIso = new Date(nowMs()).toISOString();
 
       return executor.transaction(async (tx) => {
+        const s2Guard = await tx.query<{ is_s2: boolean }>(
+          `SELECT (
+             EXISTS (
+               SELECT 1 FROM workspace_drive_connections c
+               WHERE c.workspace_id = $1
+                 AND (
+                   c.connection_status IN ('ready', 'connected', 'provisioning', 'needs_reconnect', 'provisioning_failed')
+                   OR c.workspace_root_folder_id IS NOT NULL
+                 )
+             )
+             OR EXISTS (
+               SELECT 1 FROM workspace_drive_collection_sync s
+               WHERE s.workspace_id = $1
+             )
+           ) AS is_s2`,
+          [params.workspaceId]
+        );
+        if (s2Guard.rows[0]?.is_s2) {
+          throw new Error(
+            'STAGE2_WORKSPACE_PROTECTED: Stage 1 archival cannot delete sync_records or sync_operations for a Stage 2 workspace.'
+          );
+        }
+
         const wsState = await ensureWorkspaceStateTx(tx, params.workspaceId, true);
 
         await tx.query(
