@@ -2696,5 +2696,107 @@ export function createSyncApiRouter(deps: SyncApiRouterDependencies): express.Ro
     }
   });
 
+  // 11. Explicit Non-Destructive Pull From Google Drive (Admin full workspace; Staff own folder + permitted shared)
+  const drivePullBodySchema = z
+    .object({
+      applyMode: z.enum(['preview', 'apply', 'fill_missing']).default('apply'),
+      includeLegacyStage1: z.boolean().default(true),
+    })
+    .strict();
+
+  router.post('/api/workspaces/:workspaceId/sync/drive-pull', async (req, res) => {
+    const workspaceId = String(req.params.workspaceId || '').trim();
+    if (!deps.isValidWorkspaceId(workspaceId)) {
+      res.status(400).json({ error: 'Invalid workspaceId format.' });
+      return;
+    }
+    const auth = await deps.verifyWorkspaceCaller(req, res, workspaceId, {
+      requireActivePass: false,
+    });
+    if (!auth) return;
+    if (!deps.stage2DriveSyncEngine) {
+      res.status(503).json({
+        code: deps.postgresConfigError ? 'POSTGRES_CONFIG_ERROR' : 'STAGE2_SYNC_UNAVAILABLE',
+        error: 'Google Drive pull is unavailable (PostgreSQL not configured).',
+      });
+      return;
+    }
+    const parsed = drivePullBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        error: parsed.error.issues[0]?.message || 'Invalid Google Drive pull options.',
+      });
+      return;
+    }
+    try {
+      const pullResult = await deps.stage2DriveSyncEngine.pullFromGoogleDrive({
+        workspaceId,
+        actorUid: auth.caller.uid,
+        actorRole: auth.teamCaller.role,
+        isMaster: Boolean(auth.teamCaller.isMaster),
+        applyMode: parsed.data.applyMode,
+        includeLegacyStage1: parsed.data.includeLegacyStage1,
+      });
+
+      if (pullResult.reconnectRequired || pullResult.errorCode === 'DRIVE_RECONNECT_REQUIRED') {
+        res.status(401).json({
+          ok: false,
+          code: 'DRIVE_RECONNECT_REQUIRED',
+          error:
+            pullResult.errorMessage ||
+            'Google Drive authorization expired or was revoked. Please reconnect Google Drive.',
+          ...pullResult,
+        });
+        return;
+      }
+
+      if (
+        pullResult.errorCode === 'PULL_IN_PROGRESS' ||
+        pullResult.errorCode === 'DRIVE_CONNECTION_NOT_READY' ||
+        pullResult.errorCode?.startsWith('DRIVE_IDENTITY_') ||
+        (pullResult.errorCode?.startsWith('STAGE1_FOLDER_') &&
+          pullResult.restoredCount === 0 &&
+          pullResult.collectionsChecked === 0)
+      ) {
+        res.status(409).json({
+          ok: false,
+          code: pullResult.errorCode,
+          error:
+            pullResult.errorMessage ||
+            'Google Drive pull could not start due to workspace Drive state or an active pull.',
+          ...pullResult,
+        });
+        return;
+      }
+
+      if (pullResult.conflictsCreated.length > 0 && deps.sseBroker) {
+        for (const conflict of pullResult.conflictsCreated) {
+          deps.sseBroker.publishConflict(conflict);
+        }
+      }
+
+      res.json({ ok: true, ...pullResult });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/401|expired|revoked|BYOS_AUTH_EXPIRED/i.test(msg)) {
+        res.status(401).json({
+          ok: false,
+          code: 'DRIVE_RECONNECT_REQUIRED',
+          error: 'Google Drive authorization expired or was revoked. Please reconnect Google Drive.',
+        });
+        return;
+      }
+      if (/BYOS_DISCONNECTED/i.test(msg)) {
+        res.status(409).json({
+          ok: false,
+          code: 'DRIVE_CONNECTION_NOT_READY',
+          error: 'Google Drive is not connected for this workspace.',
+        });
+        return;
+      }
+      handleSyncRouteError(res, err, 'Failed to pull CRM records from Google Drive.');
+    }
+  });
+
   return router;
 }

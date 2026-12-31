@@ -16,8 +16,10 @@ import {
   writeParquetTable,
 } from './parquetCodec.ts';
 import type { PostgresExecutor } from './postgresPool.ts';
-import type { PostgresSyncHub } from './postgresSyncHub.ts';
+import type { PostgresSyncHub, SyncConflictItem } from './postgresSyncHub.ts';
 import { redactSecretsForLog } from './sanitization.ts';
+import { Stage1RecoveryError } from './cloudArchiveEngine.ts';
+import { Stage1TransportResolutionError } from './serverByosBroker.ts';
 import {
   type PreviousSnapshotRef,
   type WorkspaceDriveCollectionSyncRecord,
@@ -307,6 +309,78 @@ export interface Stage2ReconcileDiff {
   errors: Array<{ ownerUid: string; collection: string; error: string }>;
 }
 
+export interface Stage2DrivePullCollectionReport {
+  ownerUid: string;
+  collection: string;
+  source:
+    | 'stage2_parquet_jsonl'
+    | 'stage2_shared'
+    | 'stage1_archive'
+    | 'stage1_archive_collections'
+    | 'stage1_partitioned';
+  manifestFileId?: string | null;
+  checkedCount: number;
+  restoredCount: number;
+  skippedIdenticalCount: number;
+  preservedPostgresCount: number;
+  conflictCount: number;
+  tombstonesPreservedCount: number;
+  error?: string;
+}
+
+export interface Stage2DrivePullResult {
+  pullId: string;
+  workspaceId: string;
+  actorUid: string;
+  actorRole: 'company_admin' | 'company_staff';
+  scope: 'workspace' | 'member_and_shared';
+  applyMode: 'preview' | 'apply';
+  checkedAt: string;
+  upToDate: boolean;
+  collectionsChecked: number;
+  restoredCount: number;
+  skippedIdenticalCount: number;
+  preservedPostgresCount: number;
+  conflictCount: number;
+  tombstonesPreservedCount: number;
+  stage1FallbackUsed: boolean;
+  collections: Stage2DrivePullCollectionReport[];
+  onlyInDrive: Array<{ module: string; recordId: string; ownerUid: string; driveRevision: number }>;
+  onlyInPostgres: Array<{ module: string; recordId: string; ownerUid: string; pgRevision: number }>;
+  newerInDrive: Array<{
+    module: string;
+    recordId: string;
+    ownerUid: string;
+    driveRevision: number;
+    pgRevision: number;
+  }>;
+  newerInPostgres: Array<{
+    module: string;
+    recordId: string;
+    ownerUid: string;
+    driveRevision: number;
+    pgRevision: number;
+  }>;
+  conflictsCreated: SyncConflictItem[];
+  errors: Array<{ ownerUid: string; collection: string; error: string }>;
+  missingFiles: string[];
+  checksumFailures: Array<{
+    path: string;
+    expected?: string;
+    actual?: string;
+    reason: string;
+  }>;
+  folderIdentityErrors: string[];
+  verifiedArchiveExists: boolean;
+  stage1ArchiveId?: string | null;
+  stage1CollectionFallbackUsed?: boolean;
+  stage1ScheduledForStage2Count: number;
+  stage1VerifiedFilesCount?: number;
+  reconnectRequired?: boolean;
+  errorCode?: string;
+  errorMessage?: string;
+}
+
 interface DriveApiNode {
   id: string;
   name?: string;
@@ -352,6 +426,28 @@ export interface Stage2DriveSyncEngineOptions {
   };
   /** Optional Firestore-authoritative Drive identity registry (enforces mismatch checks & registers canonical driveFileIds). */
   identityRegistry?: DriveIdentityRegistry;
+  /** Optional read-only Stage 1 verified archive loader for pre-Stage-2 historical recovery (Admin only). */
+  loadStage1ArchiveSnapshot?: (workspaceId: string) => Promise<{
+    source: 'stage1_archive' | 'stage1_archive_collections' | 'stage1_partitioned';
+    manifestVersion: number;
+    watermarkSeq: number;
+    snapshot: object;
+    customRoles?: Array<object>;
+    tombstones?: Array<{
+      module: string;
+      recordId: string;
+      deletedAt?: string;
+      revision?: number;
+      seqNo?: number;
+    }>;
+    archiveId?: string;
+    manifestChecksum?: string;
+    manifestSha256MatchedPg?: boolean | null;
+    collectionFallbackUsed?: boolean;
+    verifiedFilesCount?: number;
+    layoutMode?: 'two_level' | 'legacy_three_level';
+    identitySource?: 'firestore' | 'folder_registry' | 'postgres_connection';
+  } | null>;
 }
 
 class Stage2CorruptJournalError extends Error {
@@ -382,6 +478,80 @@ function classifyStage2DriveError(err: unknown): {
 function sha256Hex(buf: Uint8Array | Buffer | string): string {
   return crypto.createHash('sha256').update(buf).digest('hex');
 }
+
+function stableNormalizeValue(val: unknown): unknown {
+  if (val === null || val === undefined) return val;
+  if (Array.isArray(val)) return val.map(stableNormalizeValue);
+  if (val instanceof Date) return val.toISOString();
+  if (typeof val === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const k of Object.keys(val as Record<string, unknown>).sort()) {
+      const child = (val as Record<string, unknown>)[k];
+      if (child !== undefined) {
+        out[k] = stableNormalizeValue(child);
+      }
+    }
+    return out;
+  }
+  return val;
+}
+
+function canonicalDataHash(data: Record<string, unknown>): string {
+  return sha256Hex(JSON.stringify(stableNormalizeValue(data || {})));
+}
+
+function safeParseJsonObject(val: unknown): Record<string, unknown> {
+  if (!val) return {};
+  if (typeof val === 'object' && !Array.isArray(val)) {
+    return val as Record<string, unknown>;
+  }
+  if (typeof val === 'string') {
+    try {
+      const parsed = JSON.parse(val);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      return {};
+    }
+  }
+  return {};
+}
+
+interface ReconstructedDriveRecord {
+  recordId: string;
+  ownerUid: string;
+  revision: number;
+  seqNo: number;
+  isDeleted: boolean;
+  deletedAt: string | null;
+  updatedAt: string;
+  data: Record<string, unknown>;
+}
+
+const STAGE1_ARRAY_MODULES = [
+  'companies',
+  'contacts',
+  'deals',
+  'activities',
+  'campaigns',
+  'quotes',
+  'automations',
+  'bookingLinks',
+  'teamMembers',
+  'outboundWebhooks',
+  'auditLogs',
+  'teamActivity',
+  'teamNotifications',
+  'crmHistory',
+] as const;
+
+const ADMIN_ONLY_PULL_MODULES = new Set([
+  'customRoles',
+  'auditLogs',
+  'teamSettings',
+  'outboundWebhooks',
+]);
 
 function escapeQueryVal(v: string): string {
   return String(v).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
@@ -2281,177 +2451,1136 @@ export function createStage2DriveSyncEngine(options: Stage2DriveSyncEngineOption
       return lockOutcome.result;
     },
 
+    async pullFromGoogleDrive(params: {
+      workspaceId: string;
+      actorUid: string;
+      actorRole?: string;
+      isMaster?: boolean;
+      applyMode?: 'preview' | 'apply' | 'fill_missing';
+      includeLegacyStage1?: boolean;
+    }): Promise<Stage2DrivePullResult> {
+      const workspaceId = params.workspaceId;
+      const isAdmin =
+        Boolean(params.isMaster) ||
+        params.actorRole === 'master_admin' ||
+        params.actorRole === 'company_admin';
+      const normalizedActorRole: 'company_admin' | 'company_staff' = isAdmin
+        ? 'company_admin'
+        : 'company_staff';
+      const applyMode: 'preview' | 'apply' =
+        params.applyMode === 'preview' ? 'preview' : 'apply';
+      const checkedAt = new Date(nowMs()).toISOString();
+      const pullId = `dpull_${workspaceId}_${crypto.randomBytes(6).toString('hex')}`;
+
+      const emptyResult = (extra?: {
+        reconnectRequired?: boolean;
+        errorCode?: string;
+        errorMessage?: string;
+      }): Stage2DrivePullResult => ({
+        pullId,
+        workspaceId,
+        actorUid: params.actorUid,
+        actorRole: normalizedActorRole,
+        scope: isAdmin ? 'workspace' : 'member_and_shared',
+        applyMode,
+        checkedAt,
+        upToDate: !extra?.errorCode,
+        collectionsChecked: 0,
+        restoredCount: 0,
+        skippedIdenticalCount: 0,
+        preservedPostgresCount: 0,
+        conflictCount: 0,
+        tombstonesPreservedCount: 0,
+        stage1FallbackUsed: false,
+        collections: [],
+        onlyInDrive: [],
+        onlyInPostgres: [],
+        newerInDrive: [],
+        newerInPostgres: [],
+        conflictsCreated: [],
+        errors: extra?.errorMessage
+          ? [{ ownerUid: params.actorUid, collection: '_workspace', error: extra.errorMessage }]
+          : [],
+        missingFiles: [],
+        checksumFailures: [],
+        folderIdentityErrors: [],
+        verifiedArchiveExists: false,
+        stage1ArchiveId: null,
+        stage1CollectionFallbackUsed: false,
+        stage1ScheduledForStage2Count: 0,
+        stage1VerifiedFilesCount: 0,
+        ...(extra?.reconnectRequired ? { reconnectRequired: true } : {}),
+        ...(extra?.errorCode ? { errorCode: extra.errorCode } : {}),
+        ...(extra?.errorMessage ? { errorMessage: extra.errorMessage } : {}),
+      });
+
+      const lockOutcome = await withWorkspaceLock(workspaceId, async () => {
+        const result = emptyResult();
+        result.upToDate = false;
+
+        let auditStarted = false;
+        if (applyMode === 'apply') {
+          await options.syncHub
+            .recordDrivePullAuditStart({
+              pullId,
+              workspaceId,
+              actorUid: params.actorUid,
+              actorRole: normalizedActorRole,
+              applyMode,
+            })
+            .then(() => {
+              auditStarted = true;
+            })
+            .catch(() => undefined);
+        }
+
+        const finalizeAudit = async (
+          status: 'completed' | 'completed_with_errors' | 'failed',
+          errorMsg?: string | null
+        ) => {
+          if (!auditStarted) return;
+          await options.syncHub
+            .completeDrivePullAudit({
+              pullId,
+              status,
+              collectionsChecked: result.collectionsChecked,
+              restoredCount: result.restoredCount,
+              skippedIdenticalCount: result.skippedIdenticalCount,
+              preservedPgCount: result.preservedPostgresCount,
+              conflictCount: result.conflictCount,
+              tombstonesPreservedCount: result.tombstonesPreservedCount,
+              errorCount: result.errors.length,
+              stage1FallbackUsed: result.stage1FallbackUsed,
+              details: {
+                scope: result.scope,
+                collections: result.collections,
+                onlyInDriveCount: result.onlyInDrive.length,
+                onlyInPostgresCount: result.onlyInPostgres.length,
+                newerInDriveCount: result.newerInDrive.length,
+                newerInPostgresCount: result.newerInPostgres.length,
+                missingFiles: result.missingFiles,
+                checksumFailures: result.checksumFailures,
+                folderIdentityErrors: result.folderIdentityErrors,
+                verifiedArchiveExists: result.verifiedArchiveExists,
+                stage1ArchiveId: result.stage1ArchiveId ?? null,
+                stage1CollectionFallbackUsed: Boolean(result.stage1CollectionFallbackUsed),
+                stage1ScheduledForStage2Count: result.stage1ScheduledForStage2Count,
+                stage1VerifiedFilesCount: result.stage1VerifiedFilesCount ?? 0,
+              },
+              errorMessage: errorMsg ?? null,
+            })
+            .catch(() => undefined);
+        };
+
+        const conn = await options.repository.getConnection(workspaceId);
+        const verifiedArchive = isAdmin
+          ? ((await options.syncHub.getLatestVerifiedArchiveSummary?.(workspaceId).catch(() => null)) ??
+            null)
+          : null;
+        result.verifiedArchiveExists = Boolean(verifiedArchive && verifiedArchive.recordCount > 0);
+        const canTryLegacyWithoutStage2 =
+          isAdmin &&
+          params.includeLegacyStage1 !== false &&
+          Boolean(options.loadStage1ArchiveSnapshot);
+
+        if (
+          (!conn || (conn.connectionStatus !== 'ready' && conn.connectionStatus !== 'connected')) &&
+          !canTryLegacyWithoutStage2
+        ) {
+          const isReconnect = conn?.connectionStatus === 'needs_reconnect';
+          const msg = isReconnect
+            ? 'Google Drive authorization expired or was revoked. Reconnect Google Drive before pulling.'
+            : 'Google Drive is not connected or provisioned yet for this workspace.';
+          result.reconnectRequired = isReconnect;
+          result.errorCode = isReconnect ? 'DRIVE_RECONNECT_REQUIRED' : 'DRIVE_CONNECTION_NOT_READY';
+          result.errorMessage = msg;
+          result.errors.push({ ownerUid: params.actorUid, collection: '_workspace', error: msg });
+          await finalizeAudit('failed', msg);
+          return result;
+        }
+
+        if (options.identityRegistry && conn) {
+          try {
+            const sharedFolders = await options.repository.getSharedFolders(workspaceId).catch(() => null);
+            await options.identityRegistry.assertPostgresMatchesFirestore({
+              workspaceId,
+              pgRootFolderId: conn.rootFolderId,
+              pgWorkspaceFolderId: conn.workspaceRootFolderId,
+              pgMembersFolderId: conn.membersFolderId,
+              pgSharedFolderId: sharedFolders?.sharedRootFolderId ?? undefined,
+              firebaseUid: isAdmin ? undefined : params.actorUid,
+              pgUserDriveFolderId: isAdmin
+                ? undefined
+                : (await options.repository.getMemberFolder(workspaceId, params.actorUid))?.memberRootFolderId ??
+                  null,
+            });
+          } catch (idErr) {
+            const msg = idErr instanceof Error ? idErr.message : String(idErr);
+            const code = idErr instanceof DriveIdentityError ? idErr.code : 'DRIVE_IDENTITY_MISMATCH';
+            result.errorCode = code;
+            result.errorMessage = msg;
+            result.errors.push({ ownerUid: params.actorUid, collection: '_workspace', error: msg });
+            await finalizeAudit('failed', msg);
+            return result;
+          }
+        }
+
+        let accessToken: string | null = null;
+        try {
+          const tok = await options.getAccessToken(workspaceId);
+          accessToken = tok.accessToken;
+        } catch (tokErr) {
+          const msg = tokErr instanceof Error ? tokErr.message : String(tokErr);
+          const isAuth = /401|expired|revoked|invalid_grant|reconnect/i.test(msg);
+          if (isAuth) {
+            await options.repository
+              .markConnectionStatus(workspaceId, 'needs_reconnect', { lastError: msg.slice(0, 500) })
+              .catch(() => undefined);
+          }
+          result.reconnectRequired = isAuth;
+          result.errorCode = isAuth ? 'DRIVE_RECONNECT_REQUIRED' : 'DRIVE_TOKEN_UNAVAILABLE';
+          result.errorMessage = msg;
+          result.errors.push({ ownerUid: params.actorUid, collection: '_workspace', error: msg });
+          await finalizeAudit('failed', msg);
+          return result;
+        }
+
+        const verifyDriveFileAndDownload = async (p: {
+          fileId: string;
+          ownerUid: string;
+          expectedParentFolderId?: string | null;
+          expectedSha256?: string | null;
+          isShared?: boolean;
+          label: string;
+        }): Promise<Buffer> => {
+          if (options.identityRegistry) {
+            const canonical = await options.identityRegistry.getCanonicalFile(p.fileId);
+            if (canonical) {
+              if (canonical.workspaceId !== workspaceId) {
+                throw new Error(
+                  `${p.label} belongs to a different workspace (${canonical.workspaceId}).`
+                );
+              }
+              if (canonical.status === 'deleted') {
+                throw new Error(`${p.label} is marked deleted in canonical Firestore registry.`);
+              }
+              if (!p.isShared && !canonical.isShared && canonical.ownerUid !== p.ownerUid) {
+                throw new Error(
+                  `${p.label} owner mismatch in Firestore registry (expected ${p.ownerUid}).`
+                );
+              }
+              if (
+                p.expectedParentFolderId &&
+                canonical.parentFolderId &&
+                canonical.parentFolderId !== p.expectedParentFolderId
+              ) {
+                throw new Error(
+                  `${p.label} parent folder mismatch in Firestore registry.`
+                );
+              }
+              if (
+                p.expectedSha256 &&
+                canonical.sha256Checksum &&
+                canonical.sha256Checksum !== p.expectedSha256
+              ) {
+                throw new Error(`${p.label} checksum differs from canonical Firestore metadata.`);
+              }
+            }
+          }
+
+          const meta = await driveGetMeta(accessToken!, p.fileId);
+          if (!meta || meta.trashed) {
+            throw new Error(`${p.label} is missing or trashed on Google Drive.`);
+          }
+          if (
+            p.expectedParentFolderId &&
+            Array.isArray(meta.parents) &&
+            meta.parents.length > 0 &&
+            !meta.parents.includes(p.expectedParentFolderId)
+          ) {
+            throw new Error(`${p.label} is not located inside its authorized parent folder.`);
+          }
+          if (meta.appProperties?.veyloWorkspaceId && meta.appProperties.veyloWorkspaceId !== workspaceId) {
+            throw new Error(`${p.label} Drive metadata workspace mismatch.`);
+          }
+          if (!p.isShared && meta.appProperties?.veyloOwnerUid && meta.appProperties.veyloOwnerUid !== p.ownerUid) {
+            throw new Error(`${p.label} Drive metadata owner mismatch.`);
+          }
+
+          const buf = await driveDownloadBytes(accessToken!, p.fileId);
+          if (!buf) {
+            throw new Error(`${p.label} content could not be downloaded from Google Drive.`);
+          }
+          if (p.expectedSha256 && sha256Hex(buf) !== p.expectedSha256) {
+            throw new Error(`${p.label} SHA-256 verification failed.`);
+          }
+          return buf;
+        };
+
+        const reconcileRecordMap = async (p: {
+          collectionName: string;
+          fallbackOwnerUid: string;
+          driveRecords: Map<string, ReconstructedDriveRecord>;
+          isSingletonCollection?: boolean;
+          sourceKind: Stage2DrivePullCollectionReport['source'];
+          manifestFileId?: string | null;
+        }): Promise<Stage2DrivePullCollectionReport> => {
+          const report: Stage2DrivePullCollectionReport = {
+            ownerUid: p.fallbackOwnerUid,
+            collection: p.collectionName,
+            source: p.sourceKind,
+            manifestFileId: p.manifestFileId ?? null,
+            checkedCount: p.driveRecords.size,
+            restoredCount: 0,
+            skippedIdenticalCount: 0,
+            preservedPostgresCount: 0,
+            conflictCount: 0,
+            tombstonesPreservedCount: 0,
+          };
+
+          const pgRes = await options.executor.query<Record<string, unknown>>(
+            `SELECT record_id, current_revision, owner_uid, data_json, is_deleted, deleted_at, last_operation_id
+             FROM sync_records
+             WHERE workspace_id = $1 AND module = $2`,
+            [workspaceId, p.collectionName]
+          );
+          const pgMap = new Map<
+            string,
+            {
+              revision: number;
+              ownerUid: string;
+              data: Record<string, unknown>;
+              isDeleted: boolean;
+              deletedAt: string | null;
+              lastOpId: string;
+              hash: string;
+            }
+          >();
+          for (const r of pgRes.rows) {
+            const data = safeParseJsonObject(r.data_json);
+            const recOwner = r.owner_uid ? String(r.owner_uid) : p.fallbackOwnerUid;
+            pgMap.set(String(r.record_id), {
+              revision: Number(r.current_revision || 1),
+              ownerUid: recOwner,
+              data,
+              isDeleted: Boolean(r.is_deleted),
+              deletedAt: r.deleted_at instanceof Date
+                ? r.deleted_at.toISOString()
+                : r.deleted_at ? String(r.deleted_at) : null,
+              lastOpId: String(r.last_operation_id || 'pg'),
+              hash: canonicalDataHash(data),
+            });
+          }
+
+          const seenIds = new Set<string>();
+          for (const driveRec of p.driveRecords.values()) {
+            const recId = driveRec.recordId;
+            if (!recId) continue;
+            seenIds.add(recId);
+            const pg = pgMap.get(recId);
+
+            const isStage1Source = p.sourceKind.startsWith('stage1_');
+            const restoreDriveSyncStatus: 'pending' | 'synced' = isStage1Source ? 'pending' : 'synced';
+
+            if (!pg) {
+              if (driveRec.isDeleted) {
+                // Deleted tombstone preservation: record tombstone in PostgreSQL as is_deleted=true, NEVER resurrect active!
+                if (applyMode === 'apply') {
+                  await options.syncHub.restoreMissingRecordFromDrive({
+                    workspaceId,
+                    module: p.collectionName,
+                    recordId: recId,
+                    ownerUid: driveRec.ownerUid,
+                    revision: driveRec.revision,
+                    data: driveRec.data,
+                    actorUid: params.actorUid,
+                    actorName: isStage1Source ? 'Stage 1 Archive Recovery' : 'Google Drive Pull',
+                    updatedAtIso: driveRec.updatedAt,
+                    isDeleted: true,
+                    deletedAtIso: driveRec.deletedAt || driveRec.updatedAt,
+                    driveSyncStatus: restoreDriveSyncStatus,
+                  });
+                }
+                report.tombstonesPreservedCount += 1;
+                result.tombstonesPreservedCount += 1;
+                continue;
+              }
+
+              result.onlyInDrive.push({
+                module: p.collectionName,
+                recordId: recId,
+                ownerUid: driveRec.ownerUid,
+                driveRevision: driveRec.revision,
+              });
+              if (applyMode === 'apply') {
+                const restoreRes = await options.syncHub.restoreMissingRecordFromDrive({
+                  workspaceId,
+                  module: p.collectionName,
+                  recordId: recId,
+                  ownerUid: driveRec.ownerUid,
+                  revision: driveRec.revision,
+                  data: driveRec.data,
+                  actorUid: params.actorUid,
+                  actorName: isStage1Source ? 'Stage 1 Archive Recovery' : 'Google Drive Pull',
+                  updatedAtIso: driveRec.updatedAt,
+                  isDeleted: false,
+                  deletedAtIso: null,
+                  driveSyncStatus: restoreDriveSyncStatus,
+                });
+                if (restoreRes.restored) {
+                  report.restoredCount += 1;
+                  result.restoredCount += 1;
+                  if (isStage1Source) {
+                    result.stage1ScheduledForStage2Count += 1;
+                  }
+                } else {
+                  report.skippedIdenticalCount += 1;
+                  result.skippedIdenticalCount += 1;
+                }
+              }
+              continue;
+            }
+
+            // Record exists in PostgreSQL
+            const driveHash = canonicalDataHash(driveRec.data);
+
+            // Protect PostgreSQL soft-deleted tombstones from accidental resurrection
+            if (pg.isDeleted) {
+              if (driveRec.isDeleted) {
+                report.tombstonesPreservedCount += 1;
+                result.tombstonesPreservedCount += 1;
+                report.skippedIdenticalCount += 1;
+                result.skippedIdenticalCount += 1;
+              } else if (driveRec.revision > pg.revision) {
+                result.newerInDrive.push({
+                  module: p.collectionName,
+                  recordId: recId,
+                  ownerUid: pg.ownerUid,
+                  driveRevision: driveRec.revision,
+                  pgRevision: pg.revision,
+                });
+                report.conflictCount += 1;
+                result.conflictCount += 1;
+                report.tombstonesPreservedCount += 1;
+                result.tombstonesPreservedCount += 1;
+                if (applyMode === 'apply') {
+                  const confRes = await options.syncHub.recordDrivePullConflict({
+                    workspaceId,
+                    module: p.collectionName,
+                    recordId: recId,
+                    driveRevision: driveRec.revision,
+                    driveData: driveRec.data,
+                    driveOwnerUid: driveRec.ownerUid,
+                    pgData: pg.data,
+                    pgOpId: pg.lastOpId,
+                    pgOwnerUid: pg.ownerUid,
+                    isDeleteConflict: true,
+                  });
+                  result.conflictsCreated.push(confRes.conflict);
+                }
+              } else {
+                report.tombstonesPreservedCount += 1;
+                result.tombstonesPreservedCount += 1;
+                report.preservedPostgresCount += 1;
+                result.preservedPostgresCount += 1;
+                if (pg.revision > driveRec.revision) {
+                  result.newerInPostgres.push({
+                    module: p.collectionName,
+                    recordId: recId,
+                    ownerUid: pg.ownerUid,
+                    driveRevision: driveRec.revision,
+                    pgRevision: pg.revision,
+                  });
+                }
+              }
+              continue;
+            }
+
+            if (!pg.isDeleted && driveRec.isDeleted) {
+              // Drive has a deletion tombstone while PG still has an active record
+              if (driveRec.revision > pg.revision) {
+                result.newerInDrive.push({
+                  module: p.collectionName,
+                  recordId: recId,
+                  ownerUid: pg.ownerUid,
+                  driveRevision: driveRec.revision,
+                  pgRevision: pg.revision,
+                });
+                report.conflictCount += 1;
+                result.conflictCount += 1;
+                if (applyMode === 'apply') {
+                  const confRes = await options.syncHub.recordDrivePullConflict({
+                    workspaceId,
+                    module: p.collectionName,
+                    recordId: recId,
+                    driveRevision: driveRec.revision,
+                    driveData: { ...driveRec.data, deletedAt: driveRec.deletedAt || driveRec.updatedAt },
+                    driveOwnerUid: driveRec.ownerUid,
+                    pgData: pg.data,
+                    pgOpId: pg.lastOpId,
+                    pgOwnerUid: pg.ownerUid,
+                    isDeleteConflict: true,
+                  });
+                  result.conflictsCreated.push(confRes.conflict);
+                }
+              } else {
+                report.preservedPostgresCount += 1;
+                result.preservedPostgresCount += 1;
+                result.newerInPostgres.push({
+                  module: p.collectionName,
+                  recordId: recId,
+                  ownerUid: pg.ownerUid,
+                  driveRevision: driveRec.revision,
+                  pgRevision: pg.revision,
+                });
+              }
+              continue;
+            }
+
+            // Both active
+            if (pg.revision > driveRec.revision) {
+              result.newerInPostgres.push({
+                module: p.collectionName,
+                recordId: recId,
+                ownerUid: pg.ownerUid,
+                driveRevision: driveRec.revision,
+                pgRevision: pg.revision,
+              });
+              report.preservedPostgresCount += 1;
+              result.preservedPostgresCount += 1;
+            } else if (driveRec.revision === pg.revision && driveHash === pg.hash) {
+              report.skippedIdenticalCount += 1;
+              result.skippedIdenticalCount += 1;
+            } else {
+              // Drive has newer revision OR equal revision with diverging payload -> preserve PG & flag conflict!
+              result.newerInDrive.push({
+                module: p.collectionName,
+                recordId: recId,
+                ownerUid: pg.ownerUid,
+                driveRevision: driveRec.revision,
+                pgRevision: pg.revision,
+              });
+              report.conflictCount += 1;
+              result.conflictCount += 1;
+              if (applyMode === 'apply') {
+                const confRes = await options.syncHub.recordDrivePullConflict({
+                  workspaceId,
+                  module: p.collectionName,
+                  recordId: recId,
+                  driveRevision: driveRec.revision,
+                  driveData: driveRec.data,
+                  driveOwnerUid: driveRec.ownerUid,
+                  pgData: pg.data,
+                  pgOpId: pg.lastOpId,
+                  pgOwnerUid: pg.ownerUid,
+                  isDeleteConflict: false,
+                });
+                result.conflictsCreated.push(confRes.conflict);
+              }
+            }
+          }
+
+          for (const [recId, pg] of pgMap.entries()) {
+            if (!seenIds.has(recId) && (p.isSingletonCollection || pg.ownerUid === p.fallbackOwnerUid)) {
+              result.onlyInPostgres.push({
+                module: p.collectionName,
+                recordId: recId,
+                ownerUid: pg.ownerUid,
+                pgRevision: pg.revision,
+              });
+            }
+          }
+
+          return report;
+        };
+
+        // 1. Discover Stage 2 collection targets within authorized caller scope
+        type PullCollectionTarget = {
+          ownerUid: string;
+          collectionName: string;
+          manifestFileId: string;
+          collectionFolderId?: string | null;
+          snapshotsFolderId?: string | null;
+          journalFolderId?: string | null;
+          isShared: boolean;
+        };
+
+        const targets: PullCollectionTarget[] = [];
+        const seenTargetKeys = new Set<string>();
+        const coveredStage2RecordKeys = new Set<string>();
+
+        const allCols = await options.repository.listCollectionSyncsForWorkspace(
+          workspaceId,
+          isAdmin ? undefined : params.actorUid
+        );
+        for (const col of allCols) {
+          if (!col.manifestFileId) continue;
+          if (!isAdmin && ADMIN_ONLY_PULL_MODULES.has(col.collectionName)) continue;
+          const k = `${col.ownerUid}::${col.collectionName}`;
+          if (seenTargetKeys.has(k)) continue;
+          seenTargetKeys.add(k);
+          targets.push({
+            ownerUid: col.ownerUid,
+            collectionName: col.collectionName,
+            manifestFileId: col.manifestFileId,
+            collectionFolderId: col.collectionFolderId,
+            snapshotsFolderId: col.snapshotsFolderId,
+            journalFolderId: col.journalFolderId,
+            isShared: false,
+          });
+        }
+
+        // Discover canonical registered manifest files in PG workspace_drive_files (incl. shared collections or rebuilt DBs)
+        const registeredFiles = isAdmin
+          ? await options.repository.listDriveFilesForWorkspace(workspaceId, 'crm').catch(() => [])
+          : await options.repository.listDriveFilesForMember(workspaceId, params.actorUid, 'crm').catch(() => []);
+        const sharedFiles = await options.repository
+          .listDriveFilesForWorkspace(workspaceId, 'shared_files')
+          .catch(() => []);
+
+        for (const rf of [...registeredFiles, ...sharedFiles]) {
+          if (!rf.sourceCategory.startsWith('crm_manifest_')) continue;
+          const collectionName = rf.sourceCategory.slice('crm_manifest_'.length);
+          if (!collectionName) continue;
+          if (!isAdmin && !rf.isShared && rf.ownerUid !== params.actorUid) continue;
+          if (!isAdmin && ADMIN_ONLY_PULL_MODULES.has(collectionName)) continue;
+          const k = `${rf.ownerUid}::${collectionName}`;
+          if (seenTargetKeys.has(k)) continue;
+          seenTargetKeys.add(k);
+          targets.push({
+            ownerUid: rf.ownerUid,
+            collectionName,
+            manifestFileId: rf.driveFileId,
+            collectionFolderId: rf.parentFolderId,
+            isShared: Boolean(rf.isShared),
+          });
+        }
+
+        // Canonical ID-based subfolder traversal when a member's CRM folder has collections not yet in PG collection_sync
+        if (accessToken && conn && (conn.connectionStatus === 'ready' || conn.connectionStatus === 'connected')) {
+          const scopeMembers = isAdmin
+            ? await options.repository.listMemberFolders(workspaceId, { includeRevoked: false })
+            : await options.repository
+                .getMemberFolder(workspaceId, params.actorUid)
+                .then((m) => (m ? [m] : []));
+
+          const discoverCollectionSubfolders = async (
+            parentFolderId: string,
+            memberUid: string
+          ): Promise<void> => {
+            const q = encodeURIComponent(
+              `mimeType = '${DRIVE_FOLDER_MIME}' and trashed = false and '${escapeQueryVal(parentFolderId)}' in parents and appProperties has { key='veyloWorkspaceId' and value='${escapeQueryVal(workspaceId)}' }`
+            );
+            const fields = encodeURIComponent('files(id,name,mimeType,trashed,parents,appProperties)');
+            const resp = await fetchImpl(
+              `https://www.googleapis.com/drive/v3/files?q=${q}&pageSize=100&fields=${fields}`,
+              { headers: { Authorization: `Bearer ${accessToken}` } }
+            );
+            if (!resp.ok) return;
+            const json = (await resp.json().catch(() => ({}))) as { files?: DriveApiNode[] };
+            for (const sub of json.files || []) {
+              if (!sub.id || sub.trashed) continue;
+              const nodeKey = sub.appProperties?.veyloNodeKey || '';
+              if (sub.appProperties?.veyloUserId && sub.appProperties.veyloUserId !== memberUid) continue;
+              if (nodeKey === `member:${memberUid}:crm:OtherCollections`) {
+                await discoverCollectionSubfolders(sub.id, memberUid);
+                continue;
+              }
+              const prefix = `member:${memberUid}:crm:`;
+              if (!nodeKey.startsWith(prefix)) continue;
+              const collectionName = nodeKey.slice(prefix.length);
+              if (!collectionName || (!isAdmin && ADMIN_ONLY_PULL_MODULES.has(collectionName))) continue;
+              const k = `${memberUid}::${collectionName}`;
+              if (seenTargetKeys.has(k)) continue;
+              const manifestNode = await driveFindFileByAppProps({
+                accessToken: accessToken!,
+                parentId: sub.id,
+                appProps: {
+                  veyloWorkspaceId: workspaceId,
+                  veyloOwnerUid: memberUid,
+                  veyloArtifact: `manifest:${collectionName}`,
+                },
+              }).catch(() => null);
+              if (manifestNode?.id) {
+                seenTargetKeys.add(k);
+                targets.push({
+                  ownerUid: memberUid,
+                  collectionName,
+                  manifestFileId: manifestNode.id,
+                  collectionFolderId: sub.id,
+                  isShared: false,
+                });
+              }
+            }
+          };
+
+          for (const member of scopeMembers) {
+            if (!isAdmin && member.userId !== params.actorUid) continue;
+            if (!member.crmFolderId) continue;
+            await discoverCollectionSubfolders(member.crmFolderId, member.userId).catch(() => undefined);
+          }
+        }
+
+        // 2. Process all discovered Stage 2 collections (Parquet + JSONL replay)
+        for (const target of targets) {
+          result.collectionsChecked += 1;
+          try {
+            const manifestBuf = await verifyDriveFileAndDownload({
+              fileId: target.manifestFileId,
+              ownerUid: target.ownerUid,
+              expectedParentFolderId: target.collectionFolderId,
+              isShared: target.isShared,
+              label: `${target.collectionName} manifest`,
+            });
+            let manifest: Stage2CollectionManifest;
+            try {
+              manifest = JSON.parse(manifestBuf.toString('utf8')) as Stage2CollectionManifest;
+            } catch {
+              throw new Error('Manifest file is not valid JSON.');
+            }
+            const { manifestChecksum, ...manifestBody } = manifest;
+            const computedChecksum = sha256Hex(JSON.stringify(manifestBody));
+            if (!manifestChecksum || computedChecksum !== manifestChecksum) {
+              throw new Error('Manifest checksum verification failed — refusing to trust metadata.');
+            }
+            if (
+              manifest.workspaceId !== workspaceId ||
+              manifest.ownerUid !== target.ownerUid ||
+              manifest.collection !== target.collectionName
+            ) {
+              throw new Error('Manifest workspace, owner, or collection identity mismatch.');
+            }
+
+            if (manifest.schemaFile?.driveFileId) {
+              const schemaBuf = await verifyDriveFileAndDownload({
+                fileId: manifest.schemaFile.driveFileId,
+                ownerUid: target.ownerUid,
+                expectedParentFolderId: target.collectionFolderId,
+                expectedSha256: manifest.schemaFile.sha256Checksum,
+                isShared: target.isShared,
+                label: `${target.collectionName} schema.json`,
+              });
+              const parsedSchema = JSON.parse(schemaBuf.toString('utf8')) as {
+                collection?: string;
+                schemaVersion?: number;
+              };
+              if (
+                parsedSchema.collection !== target.collectionName ||
+                Number(parsedSchema.schemaVersion || 0) !== Number(manifest.schemaVersion || 0)
+              ) {
+                throw new Error(`schema.json version or collection mismatch for ${target.collectionName}.`);
+              }
+            }
+
+            const snapBuf = await verifyDriveFileAndDownload({
+              fileId: manifest.latestSnapshot.driveFileId,
+              ownerUid: target.ownerUid,
+              expectedParentFolderId: target.snapshotsFolderId,
+              expectedSha256: manifest.latestSnapshot.sha256Checksum,
+              isShared: target.isShared,
+              label: `${target.collectionName} Parquet snapshot`,
+            });
+            const decoded = readParquetTable(snapBuf);
+
+            // Reconstruct records from Parquet snapshot
+            const driveRecords = new Map<string, ReconstructedDriveRecord>();
+            for (const row of decoded.rows) {
+              const recId = String(row.record_id || '').trim();
+              if (!recId) continue;
+              if (row.workspace_id && String(row.workspace_id) !== workspaceId) {
+                throw new Error(
+                  `Parquet row ${recId} belongs to wrong workspace (${String(row.workspace_id)}).`
+                );
+              }
+              if (row.module && String(row.module) !== target.collectionName) {
+                throw new Error(
+                  `Parquet row ${recId} belongs to wrong collection (${String(row.module)}).`
+                );
+              }
+              const rowOwner =
+                typeof row.owner_uid === 'string' && row.owner_uid.trim()
+                  ? row.owner_uid.trim()
+                  : target.ownerUid;
+              const parsedData = safeParseJsonObject(row.data_json);
+              driveRecords.set(recId, {
+                recordId: recId,
+                ownerUid: rowOwner,
+                revision: Math.max(1, Number(row.revision || 1)),
+                seqNo: Math.max(0, Number(row.last_seq_no || 0)),
+                isDeleted: Boolean(row.is_deleted),
+                deletedAt: typeof row.deleted_at === 'string' && row.deleted_at ? row.deleted_at : null,
+                updatedAt:
+                  typeof row.updated_at === 'string' && row.updated_at ? row.updated_at : checkedAt,
+                data: parsedData,
+              });
+              coveredStage2RecordKeys.add(`${target.collectionName}::${recId}`);
+            }
+
+            // Replay changes.jsonl incremental journal on top of Parquet snapshot!
+            if (manifest.journal?.driveFileId) {
+              const journalBuf = await verifyDriveFileAndDownload({
+                fileId: manifest.journal.driveFileId,
+                ownerUid: target.ownerUid,
+                expectedParentFolderId: target.journalFolderId,
+                expectedSha256: manifest.journal.sha256Checksum,
+                isShared: target.isShared,
+                label: `${target.collectionName} journal/changes.jsonl`,
+              });
+              const entries = parseJsonlEntries(
+                journalBuf.toString('utf8'),
+                `${target.collectionName}/journal/changes.jsonl`
+              ).sort((a, b) => Number(a.seqNo || 0) - Number(b.seqNo || 0));
+
+              for (const entry of entries) {
+                const recId = typeof entry.recordId === 'string' ? entry.recordId.trim() : '';
+                if (!recId) continue;
+                const seqNo = Math.max(0, Number(entry.seqNo || 0));
+                const resultingRev = Math.max(1, Number(entry.resultingRevision || 1));
+                const existing = driveRecords.get(recId);
+                if (existing && seqNo <= existing.seqNo && resultingRev <= existing.revision) {
+                  continue;
+                }
+                const payload = safeParseJsonObject(entry.payload);
+                const opType = typeof entry.opType === 'string' ? entry.opType : 'update';
+                const timestamp =
+                  typeof entry.timestamp === 'string' && entry.timestamp ? entry.timestamp : checkedAt;
+                const actorUid =
+                  typeof entry.actorUid === 'string' && entry.actorUid.trim()
+                    ? entry.actorUid.trim()
+                    : existing?.ownerUid || target.ownerUid;
+
+                let nextData: Record<string, unknown>;
+                let isDeleted = existing?.isDeleted ?? false;
+                let deletedAt = existing?.deletedAt ?? null;
+
+                if (opType === 'delete') {
+                  nextData = { ...(existing?.data || {}), ...payload, id: recId };
+                  deletedAt =
+                    typeof payload.deletedAt === 'string' && payload.deletedAt
+                      ? payload.deletedAt
+                      : timestamp;
+                  nextData.deletedAt = deletedAt;
+                  isDeleted = true;
+                } else if (opType === 'restore') {
+                  nextData = { ...(existing?.data || {}), ...payload, id: recId };
+                  delete nextData.deletedAt;
+                  isDeleted = false;
+                  deletedAt = null;
+                } else if (opType === 'create') {
+                  nextData = { ...payload, id: recId };
+                  isDeleted = Boolean(payload.deletedAt);
+                  deletedAt = typeof payload.deletedAt === 'string' ? payload.deletedAt : null;
+                } else {
+                  nextData = { ...(existing?.data || {}), ...payload, id: recId };
+                  if (payload.deletedAt && typeof payload.deletedAt === 'string') {
+                    isDeleted = true;
+                    deletedAt = payload.deletedAt;
+                  } else if (isDeleted && !('deletedAt' in payload)) {
+                    isDeleted = false;
+                    deletedAt = null;
+                  }
+                }
+
+                driveRecords.set(recId, {
+                  recordId: recId,
+                  ownerUid:
+                    (typeof payload.ownerId === 'string' && payload.ownerId.trim()) ||
+                    existing?.ownerUid ||
+                    actorUid,
+                  revision: existing ? Math.max(existing.revision, resultingRev) : resultingRev,
+                  seqNo: existing ? Math.max(existing.seqNo, seqNo) : seqNo,
+                  isDeleted,
+                  deletedAt,
+                  updatedAt: timestamp,
+                  data: nextData,
+                });
+                coveredStage2RecordKeys.add(`${target.collectionName}::${recId}`);
+              }
+            }
+
+            const report = await reconcileRecordMap({
+              collectionName: target.collectionName,
+              fallbackOwnerUid: target.ownerUid,
+              driveRecords,
+              isSingletonCollection: WORKSPACE_SINGLETON_MODULES.has(target.collectionName),
+              sourceKind: target.isShared ? 'stage2_shared' : 'stage2_parquet_jsonl',
+              manifestFileId: target.manifestFileId,
+            });
+            result.collections.push(report);
+          } catch (err) {
+            const safeMsg = redactSecretsForLog(err instanceof Error ? err.message : String(err));
+            if (err instanceof Stage2DriveAuthError || /\b401\b|expired|revoked/i.test(safeMsg)) {
+              result.reconnectRequired = true;
+              result.errorCode = 'DRIVE_RECONNECT_REQUIRED';
+            }
+            result.errors.push({
+              ownerUid: target.ownerUid,
+              collection: target.collectionName,
+              error: safeMsg,
+            });
+            result.collections.push({
+              ownerUid: target.ownerUid,
+              collection: target.collectionName,
+              source: target.isShared ? 'stage2_shared' : 'stage2_parquet_jsonl',
+              manifestFileId: target.manifestFileId,
+              checkedCount: 0,
+              restoredCount: 0,
+              skippedIdenticalCount: 0,
+              preservedPostgresCount: 0,
+              conflictCount: 0,
+              tombstonesPreservedCount: 0,
+              error: safeMsg,
+            });
+          }
+        }
+
+        // 3. Optional Stage 1 Legacy Drive Archive Fallback Recovery (Admin only)
+        if (canTryLegacyWithoutStage2 && options.loadStage1ArchiveSnapshot && !result.reconnectRequired) {
+          try {
+            const stage1 = await options.loadStage1ArchiveSnapshot(workspaceId);
+            if (stage1 && stage1.snapshot) {
+              result.stage1FallbackUsed = true;
+              result.stage1ArchiveId = stage1.archiveId ?? verifiedArchive?.archiveId ?? null;
+              result.stage1CollectionFallbackUsed = Boolean(stage1.collectionFallbackUsed);
+              result.stage1VerifiedFilesCount = stage1.verifiedFilesCount ?? 0;
+              const snap = stage1.snapshot as Record<string, unknown>;
+              const tombstoneByKey = new Map<
+                string,
+                { deletedAt: string; revision: number; seqNo: number }
+              >();
+              for (const t of stage1.tombstones || []) {
+                tombstoneByKey.set(`${t.module}::${t.recordId}`, {
+                  deletedAt: t.deletedAt || checkedAt,
+                  revision: Math.max(1, Number(t.revision || 1)),
+                  seqNo: Math.max(0, Number(t.seqNo || 0)),
+                });
+              }
+
+              const stage1Modules = new Map<string, Map<string, ReconstructedDriveRecord>>();
+              const pushStage1Item = (
+                moduleName: string,
+                recordId: string,
+                itemData: Record<string, unknown>,
+                isDeleted = false,
+                deletedAt: string | null = null,
+                revision = 1
+              ) => {
+                if (!recordId || coveredStage2RecordKeys.has(`${moduleName}::${recordId}`)) {
+                  return;
+                }
+                let modMap = stage1Modules.get(moduleName);
+                if (!modMap) {
+                  modMap = new Map();
+                  stage1Modules.set(moduleName, modMap);
+                }
+                const ownerUid =
+                  (typeof itemData.ownerId === 'string' && itemData.ownerId.trim()) ||
+                  (typeof itemData.ownerUid === 'string' && itemData.ownerUid.trim()) ||
+                  params.actorUid;
+                const tomb = tombstoneByKey.get(`${moduleName}::${recordId}`);
+                const effectiveDeleted = isDeleted || Boolean(tomb);
+                const effectiveDeletedAt = deletedAt || tomb?.deletedAt || null;
+                const effectiveRev = Math.max(
+                  1,
+                  revision,
+                  Number(itemData.revision || 1),
+                  tomb?.revision || 1
+                );
+                modMap.set(recordId, {
+                  recordId,
+                  ownerUid,
+                  revision: effectiveRev,
+                  seqNo: stage1.watermarkSeq || 0,
+                  isDeleted: effectiveDeleted,
+                  deletedAt: effectiveDeletedAt,
+                  updatedAt:
+                    typeof itemData.updatedAt === 'string' && itemData.updatedAt
+                      ? itemData.updatedAt
+                      : checkedAt,
+                  data: itemData,
+                });
+              };
+
+              if (snap.workspace && typeof snap.workspace === 'object') {
+                pushStage1Item(
+                  'workspace',
+                  workspaceId,
+                  snap.workspace as Record<string, unknown>
+                );
+              }
+              if (snap.teamSettings && typeof snap.teamSettings === 'object') {
+                pushStage1Item(
+                  'teamSettings',
+                  workspaceId,
+                  snap.teamSettings as Record<string, unknown>
+                );
+              }
+              for (const roleRaw of stage1.customRoles || []) {
+                const roleItem = roleRaw as Record<string, unknown>;
+                const rid = typeof roleItem.id === 'string' ? roleItem.id : '';
+                if (rid) pushStage1Item('customRoles', rid, roleItem);
+              }
+              for (const modName of STAGE1_ARRAY_MODULES) {
+                const list = Array.isArray(snap[modName])
+                  ? (snap[modName] as Array<Record<string, unknown>>)
+                  : [];
+                for (const item of list) {
+                  const rawId =
+                    typeof item?.id === 'string' && item.id.trim()
+                      ? item.id.trim()
+                      : modName === 'crmHistory' &&
+                          typeof item?.eventKey === 'string' &&
+                          item.eventKey.trim()
+                        ? item.eventKey.trim()
+                        : '';
+                  if (!rawId) continue;
+                  const delAt = typeof item.deletedAt === 'string' ? item.deletedAt : null;
+                  pushStage1Item(modName, rawId, item, Boolean(delAt), delAt);
+                }
+              }
+              // Pure deleted tombstones that were removed from active arrays in Stage 1 snapshot
+              for (const t of stage1.tombstones || []) {
+                if (coveredStage2RecordKeys.has(`${t.module}::${t.recordId}`)) continue;
+                const modMap = stage1Modules.get(t.module);
+                if (!modMap || !modMap.has(t.recordId)) {
+                  pushStage1Item(
+                    t.module,
+                    t.recordId,
+                    { id: t.recordId, deletedAt: t.deletedAt || checkedAt },
+                    true,
+                    t.deletedAt || checkedAt,
+                    t.revision || 1
+                  );
+                }
+              }
+
+              for (const [modName, driveRecords] of stage1Modules.entries()) {
+                result.collectionsChecked += 1;
+                const report = await reconcileRecordMap({
+                  collectionName: modName,
+                  fallbackOwnerUid: params.actorUid,
+                  driveRecords,
+                  isSingletonCollection: true,
+                  sourceKind: stage1.source,
+                });
+                result.collections.push(report);
+              }
+            }
+          } catch (s1Err) {
+            const safeMsg = redactSecretsForLog(s1Err instanceof Error ? s1Err.message : String(s1Err));
+            if (s1Err instanceof Stage1RecoveryError) {
+              result.missingFiles.push(...s1Err.missingFiles);
+              result.checksumFailures.push(...s1Err.checksumFailures);
+              result.folderIdentityErrors.push(...s1Err.folderIdentityErrors);
+              if (result.restoredCount === 0 && !result.errorCode) {
+                result.errorCode = s1Err.code;
+                result.errorMessage = safeMsg;
+              }
+            } else if (s1Err instanceof Stage1TransportResolutionError) {
+              if (s1Err.category === 'missing_files') {
+                result.missingFiles.push(String(s1Err.details?.missingPath || safeMsg));
+              } else {
+                result.folderIdentityErrors.push(safeMsg);
+              }
+              if (result.restoredCount === 0 && !result.errorCode) {
+                result.errorCode = s1Err.code;
+                result.errorMessage = safeMsg;
+              }
+            } else if (s1Err instanceof DriveIdentityError) {
+              result.folderIdentityErrors.push(safeMsg);
+              if (result.restoredCount === 0 && !result.errorCode) {
+                result.errorCode = s1Err.code;
+                result.errorMessage = safeMsg;
+              }
+            } else if (result.restoredCount === 0 && !result.errorCode) {
+              result.errorCode = 'STAGE1_RECOVERY_FAILED';
+              result.errorMessage = safeMsg;
+            }
+            result.errors.push({
+              ownerUid: params.actorUid,
+              collection: '_stage1_archive',
+              error: safeMsg,
+            });
+          }
+        }
+
+        const missingExpectedStage1Archive =
+          isAdmin &&
+          params.includeLegacyStage1 !== false &&
+          result.verifiedArchiveExists &&
+          !result.stage1FallbackUsed &&
+          result.errors.length === 0;
+        if (missingExpectedStage1Archive) {
+          const msg = `PostgreSQL records a verified historical Stage 1 archive (${verifiedArchive!.archiveId}, ${verifiedArchive!.recordCount} records), but it was not recovered from Google Drive.`;
+          result.folderIdentityErrors.push(msg);
+          result.errors.push({
+            ownerUid: params.actorUid,
+            collection: '_stage1_archive',
+            error: msg,
+          });
+          if (result.restoredCount === 0 && !result.errorCode) {
+            result.errorCode = 'STAGE1_ARCHIVE_UNRECOVERED';
+            result.errorMessage = msg;
+          }
+        }
+
+        result.upToDate =
+          result.restoredCount === 0 &&
+          result.conflictCount === 0 &&
+          result.errors.length === 0 &&
+          result.missingFiles.length === 0 &&
+          result.checksumFailures.length === 0 &&
+          result.folderIdentityErrors.length === 0 &&
+          !(
+            result.verifiedArchiveExists &&
+            !result.stage1FallbackUsed &&
+            params.includeLegacyStage1 !== false
+          );
+
+        await finalizeAudit(
+          result.errors.length > 0 ? 'completed_with_errors' : 'completed',
+          result.errors[0]?.error ?? null
+        );
+        return result;
+      });
+
+      if (!lockOutcome.acquired || !lockOutcome.result) {
+        return emptyResult({
+          errorCode: 'PULL_IN_PROGRESS',
+          errorMessage: 'Another Google Drive operation is already running for this workspace. Please retry in a moment.',
+        });
+      }
+      return lockOutcome.result;
+    },
+
     async reconcileFromDrive(params: {
       workspaceId: string;
       applyMode?: 'preview' | 'fill_missing';
       actorUid: string;
     }): Promise<Stage2ReconcileDiff> {
-      const applyMode = params.applyMode ?? 'preview';
-      const checkedAt = new Date(nowMs()).toISOString();
-      const diff: Stage2ReconcileDiff = {
+      const pull = await this.pullFromGoogleDrive({
         workspaceId: params.workspaceId,
-        applyMode,
-        checkedAt,
-        collectionsChecked: 0,
-        onlyInDrive: [],
-        onlyInPostgres: [],
-        newerInDrive: [],
-        newerInPostgres: [],
-        matchedCount: 0,
-        restoredCount: 0,
-        errors: [],
-      };
-
-      const { accessToken } = await options.getAccessToken(params.workspaceId);
-      const collections = await options.repository.listCollectionSyncsForWorkspace(params.workspaceId);
-
-      for (const col of collections) {
-        if (!col.manifestFileId) continue;
-        diff.collectionsChecked += 1;
-        try {
-          const manifestBuf = await driveDownloadBytes(accessToken, col.manifestFileId);
-          if (!manifestBuf) {
-            diff.errors.push({
-              ownerUid: col.ownerUid,
-              collection: col.collectionName,
-              error: 'Manifest file missing on Google Drive.',
-            });
-            continue;
-          }
-          const manifest = JSON.parse(manifestBuf.toString('utf8')) as Stage2CollectionManifest;
-          const { manifestChecksum, ...manifestBody } = manifest;
-          const computedChecksum = sha256Hex(JSON.stringify(manifestBody));
-          if (!manifestChecksum || computedChecksum !== manifestChecksum) {
-            diff.errors.push({
-              ownerUid: col.ownerUid,
-              collection: col.collectionName,
-              error: 'Manifest checksum verification failed — refusing to trust metadata.',
-            });
-            continue;
-          }
-          if (
-            manifest.workspaceId !== params.workspaceId ||
-            manifest.ownerUid !== col.ownerUid ||
-            manifest.collection !== col.collectionName
-          ) {
-            diff.errors.push({
-              ownerUid: col.ownerUid,
-              collection: col.collectionName,
-              error: 'Manifest workspace, owner, or collection identity mismatch.',
-            });
-            continue;
-          }
-          const snapBuf = await driveDownloadBytes(accessToken, manifest.latestSnapshot.driveFileId);
-          if (!snapBuf) {
-            diff.errors.push({
-              ownerUid: col.ownerUid,
-              collection: col.collectionName,
-              error: 'Latest Parquet snapshot missing on Google Drive.',
-            });
-            continue;
-          }
-          if (sha256Hex(snapBuf) !== manifest.latestSnapshot.sha256Checksum) {
-            diff.errors.push({
-              ownerUid: col.ownerUid,
-              collection: col.collectionName,
-              error: 'Parquet snapshot SHA-256 verification failed.',
-            });
-            continue;
-          }
-          const decoded = readParquetTable(snapBuf);
-          const pgRes = await options.executor.query<Record<string, unknown>>(
-            `SELECT record_id, current_revision, owner_uid FROM sync_records
-             WHERE workspace_id = $1 AND module = $2`,
-            [params.workspaceId, col.collectionName]
-          );
-          const pgMap = new Map<string, { revision: number; ownerUid: string }>();
-          for (const r of pgRes.rows) {
-            pgMap.set(String(r.record_id), {
-              revision: Number(r.current_revision || 1),
-              ownerUid: r.owner_uid ? String(r.owner_uid) : col.ownerUid,
-            });
-          }
-
-          const seenIds = new Set<string>();
-          for (const row of decoded.rows) {
-            const recId = String(row.record_id || '');
-            if (!recId) continue;
-            seenIds.add(recId);
-            const driveRev = Number(row.revision || 1);
-            const originalOwnerUid =
-              typeof row.owner_uid === 'string' && row.owner_uid.trim()
-                ? row.owner_uid.trim()
-                : col.ownerUid;
-            const pg = pgMap.get(recId);
-            if (!pg) {
-              diff.onlyInDrive.push({
-                module: col.collectionName,
-                recordId: recId,
-                ownerUid: originalOwnerUid,
-                driveRevision: driveRev,
-              });
-              if (applyMode === 'fill_missing' && !row.is_deleted) {
-                let parsedData: Record<string, unknown> = {};
-                if (typeof row.data_json === 'string') {
-                  parsedData = JSON.parse(row.data_json) as Record<string, unknown>;
-                }
-                const restoreRes = await options.syncHub.restoreMissingRecordFromDrive({
-                  workspaceId: params.workspaceId,
-                  module: col.collectionName,
-                  recordId: recId,
-                  ownerUid: originalOwnerUid,
-                  revision: driveRev,
-                  data: parsedData,
-                  actorUid: params.actorUid,
-                  updatedAtIso: typeof row.updated_at === 'string' ? row.updated_at : undefined,
-                  isDeleted: Boolean(row.is_deleted),
-                  deletedAtIso: typeof row.deleted_at === 'string' ? row.deleted_at : null,
-                });
-                if (restoreRes.restored) {
-                  diff.restoredCount += 1;
-                }
-              }
-            } else if (driveRev > pg.revision) {
-              diff.newerInDrive.push({
-                module: col.collectionName,
-                recordId: recId,
-                ownerUid: pg.ownerUid,
-                driveRevision: driveRev,
-                pgRevision: pg.revision,
-              });
-            } else if (pg.revision > driveRev) {
-              diff.newerInPostgres.push({
-                module: col.collectionName,
-                recordId: recId,
-                ownerUid: pg.ownerUid,
-                driveRevision: driveRev,
-                pgRevision: pg.revision,
-              });
-            } else {
-              diff.matchedCount += 1;
-            }
-          }
-
-          for (const [recId, pg] of pgMap.entries()) {
-            if (!seenIds.has(recId) && pg.ownerUid === col.ownerUid) {
-              diff.onlyInPostgres.push({
-                module: col.collectionName,
-                recordId: recId,
-                ownerUid: pg.ownerUid,
-                pgRevision: pg.revision,
-              });
-            }
-          }
-        } catch (err) {
-          diff.errors.push({
-            ownerUid: col.ownerUid,
-            collection: col.collectionName,
-            error: redactSecretsForLog(err instanceof Error ? err.message : String(err)),
-          });
-        }
+        actorUid: params.actorUid,
+        actorRole: 'company_admin',
+        isMaster: false,
+        applyMode: params.applyMode === 'fill_missing' ? 'apply' : 'preview',
+      });
+      if (pull.errorCode && pull.errors.length > 0 && pull.collectionsChecked === 0) {
+        throw new Error(pull.errorMessage || pull.errors[0]!.error);
       }
-
-      return diff;
+      return {
+        workspaceId: pull.workspaceId,
+        applyMode: params.applyMode ?? 'preview',
+        checkedAt: pull.checkedAt,
+        collectionsChecked: pull.collectionsChecked,
+        onlyInDrive: pull.onlyInDrive,
+        onlyInPostgres: pull.onlyInPostgres,
+        newerInDrive: pull.newerInDrive,
+        newerInPostgres: pull.newerInPostgres,
+        matchedCount: pull.skippedIdenticalCount,
+        restoredCount: pull.restoredCount,
+        errors: pull.errors,
+      };
     },
 
     async runPendingSyncCycle(): Promise<Stage2DriveSyncResult[]> {

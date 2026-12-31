@@ -1673,6 +1673,45 @@ export function createPostgresSyncHub(
       return Boolean(res.rows[0]?.is_s2);
     },
 
+    async getLatestVerifiedArchiveSummary(workspaceId: string): Promise<{
+      archiveId: string;
+      manifestVersion: number;
+      watermarkSeq: number;
+      opCount: number;
+      recordCount: number;
+      tombstoneCount: number;
+      manifestSha256: string | null;
+      provider: string;
+      status: string;
+      verifiedAt: string | null;
+      cleanedAt: string | null;
+    } | null> {
+      const res = await executor.query<Record<string, unknown>>(
+        `SELECT archive_id, manifest_version, watermark_seq, op_count, record_count,
+                tombstone_count, manifest_sha256, provider, status, verified_at, cleaned_at
+         FROM sync_archives
+         WHERE workspace_id = $1 AND status = 'verified'
+         ORDER BY manifest_version DESC, watermark_seq DESC
+         LIMIT 1`,
+        [workspaceId]
+      );
+      const row = res.rows[0];
+      if (!row) return null;
+      return {
+        archiveId: String(row.archive_id),
+        manifestVersion: Number(row.manifest_version ?? 0),
+        watermarkSeq: Number(row.watermark_seq ?? 0),
+        opCount: Number(row.op_count ?? 0),
+        recordCount: Number(row.record_count ?? 0),
+        tombstoneCount: Number(row.tombstone_count ?? 0),
+        manifestSha256: row.manifest_sha256 ? String(row.manifest_sha256) : null,
+        provider: String(row.provider || 'google-drive'),
+        status: String(row.status || 'verified'),
+        verifiedAt: toIsoStringOrNull(row.verified_at),
+        cleanedAt: toIsoStringOrNull(row.cleaned_at),
+      };
+    },
+
     async restoreMissingRecordFromDrive(params: {
       workspaceId: string;
       module: string;
@@ -1681,14 +1720,31 @@ export function createPostgresSyncHub(
       revision: number;
       data: Record<string, unknown>;
       actorUid: string;
+      actorName?: string;
       updatedAtIso?: string;
       isDeleted?: boolean;
       deletedAtIso?: string | null;
+      driveSyncStatus?: 'pending' | 'synced';
     }): Promise<{ restored: boolean; seqNo?: number }> {
       const nowIso = new Date(nowMs()).toISOString();
       const targetRev = Math.max(1, Math.floor(Number(params.revision) || 1));
       const opId = `drive_restore_${params.workspaceId}_${params.module}_${params.recordId}_r${targetRev}`;
       const updatedIso = params.updatedAtIso || nowIso;
+      const actorLabel = params.actorName || 'Google Drive Pull';
+      const driveSyncStatus: 'pending' | 'synced' =
+        params.driveSyncStatus === 'pending' ? 'pending' : 'synced';
+      const driveVerifiedAt: string | null = driveSyncStatus === 'synced' ? nowIso : null;
+      const payloadData: Record<string, unknown> = { ...(params.data || {}) };
+      if (!('id' in payloadData) || !payloadData.id) {
+        payloadData.id = params.recordId;
+      }
+      const isDel = Boolean(params.isDeleted);
+      const delIso = isDel ? (params.deletedAtIso ?? updatedIso) : null;
+      if (isDel && !('deletedAt' in payloadData)) {
+        payloadData.deletedAt = delIso;
+      } else if (!isDel && payloadData.deletedAt === null) {
+        delete payloadData.deletedAt;
+      }
 
       return executor.transaction(async (tx) => {
         const wsState = await ensureWorkspaceStateTx(tx, params.workspaceId, true);
@@ -1704,7 +1760,7 @@ export function createPostgresSyncHub(
 
         const seqNo = wsState.nextSeqNo;
         const fieldRevisions: Record<string, number> = {};
-        for (const k of Object.keys(params.data || {})) {
+        for (const k of Object.keys(payloadData)) {
           fieldRevisions[k] = targetRev;
         }
 
@@ -1716,11 +1772,11 @@ export function createPostgresSyncHub(
              client_created_at, server_received_at, idempotency_key, status,
              drive_sync_status, drive_verified_at
            ) VALUES (
-             $1, $2, $3, $4, 'Drive Reconcile',
+             $1, $2, $3, $4, $15,
              $5, $6, $7, $8, $9,
              $10::jsonb, $11::jsonb, $12,
              $13::timestamptz, $14::timestamptz, $2, 'accepted',
-             'synced', $14::timestamptz
+             $16, $17::timestamptz
            ) ON CONFLICT (workspace_id, operation_id) DO NOTHING`,
           [
             params.workspaceId,
@@ -1729,14 +1785,17 @@ export function createPostgresSyncHub(
             params.actorUid,
             params.module,
             params.recordId,
-            params.isDeleted ? 'delete' : 'create',
+            isDel ? 'delete' : 'create',
             Math.max(0, targetRev - 1),
             targetRev,
-            JSON.stringify(params.data || {}),
-            JSON.stringify(Object.keys(params.data || {})),
+            JSON.stringify(payloadData),
+            JSON.stringify(Object.keys(payloadData)),
             SYNC_SCHEMA_VERSION,
             updatedIso,
             nowIso,
+            actorLabel,
+            driveSyncStatus,
+            driveVerifiedAt,
           ]
         );
 
@@ -1756,27 +1815,187 @@ export function createPostgresSyncHub(
             params.recordId,
             targetRev,
             params.ownerUid || null,
-            JSON.stringify(params.data || {}),
+            JSON.stringify(payloadData),
             JSON.stringify(fieldRevisions),
-            Boolean(params.isDeleted),
-            params.deletedAtIso ?? null,
+            isDel,
+            delIso,
             seqNo,
             opId,
             updatedIso,
           ]
         );
 
-        await tx.query(
-          `UPDATE sync_workspace_state
-           SET next_seq_no = GREATEST(next_seq_no, $2 + 1),
-               last_accepted_seq_no = GREATEST(last_accepted_seq_no, $2),
-               updated_at = $3::timestamptz
-           WHERE workspace_id = $1`,
-          [params.workspaceId, seqNo, nowIso]
-        );
+        if (driveSyncStatus === 'pending') {
+          await tx.query(
+            `UPDATE sync_workspace_state
+             SET next_seq_no = GREATEST(next_seq_no, $2 + 1),
+                 last_accepted_seq_no = GREATEST(last_accepted_seq_no, $2),
+                 drive_sync_status = CASE
+                   WHEN drive_sync_status IN ('syncing', 'needs_reconnect') THEN drive_sync_status
+                   ELSE 'pending'
+                 END,
+                 updated_at = $3::timestamptz
+             WHERE workspace_id = $1`,
+            [params.workspaceId, seqNo, nowIso]
+          );
+        } else {
+          await tx.query(
+            `UPDATE sync_workspace_state
+             SET next_seq_no = GREATEST(next_seq_no, $2 + 1),
+                 last_accepted_seq_no = GREATEST(last_accepted_seq_no, $2),
+                 updated_at = $3::timestamptz
+             WHERE workspace_id = $1`,
+            [params.workspaceId, seqNo, nowIso]
+          );
+        }
 
         return { restored: true, seqNo };
       });
+    },
+
+    async recordDrivePullConflict(params: {
+      workspaceId: string;
+      module: string;
+      recordId: string;
+      driveRevision: number;
+      driveData: Record<string, unknown>;
+      driveOwnerUid: string;
+      pgData: Record<string, unknown>;
+      pgOpId: string;
+      pgOwnerUid: string;
+      isDeleteConflict?: boolean;
+      conflictingFields?: string[];
+    }): Promise<{ created: boolean; conflict: SyncConflictItem }> {
+      const nowIso = new Date(nowMs()).toISOString();
+      const driveOpId = `drive_pull_${params.workspaceId}_${params.module}_${params.recordId}_r${Math.max(1, params.driveRevision)}`;
+      const conflictType: SyncConflictType = params.isDeleteConflict ? 'delete_vs_edit' : 'same_field';
+
+      const computedFields =
+        params.conflictingFields && params.conflictingFields.length > 0
+          ? params.conflictingFields
+          : Array.from(
+              new Set([
+                ...Object.keys(params.driveData || {}),
+                ...Object.keys(params.pgData || {}),
+              ])
+            ).filter(
+              (k) =>
+                JSON.stringify(params.driveData?.[k] ?? null) !==
+                JSON.stringify(params.pgData?.[k] ?? null)
+            );
+
+      return executor.transaction(async (tx) => {
+        const existingRes = await tx.query<Record<string, unknown>>(
+          `SELECT * FROM sync_conflicts
+           WHERE workspace_id = $1
+             AND module = $2
+             AND record_id = $3
+             AND local_op_id = $4
+             AND status = 'open'
+           LIMIT 1`,
+          [params.workspaceId, params.module, params.recordId, driveOpId]
+        );
+        if (existingRes.rows.length > 0) {
+          return { created: false, conflict: mapConflictRow(existingRes.rows[0]!) };
+        }
+
+        const conflictId = `conf_dp_${crypto.randomBytes(8).toString('hex')}`;
+        const inserted = await tx.query<Record<string, unknown>>(
+          `INSERT INTO sync_conflicts (
+             conflict_id, workspace_id, module, record_id, conflict_type,
+             base_json, local_json, remote_json, conflicting_fields_json,
+             local_op_id, remote_op_id, local_actor_uid, remote_actor_uid,
+             status, created_at
+           ) VALUES (
+             $1, $2, $3, $4, $5,
+             $6::jsonb, $7::jsonb, $8::jsonb, $9::jsonb,
+             $10, $11, $12, $13,
+             'open', $14::timestamptz
+           ) RETURNING *`,
+          [
+            conflictId,
+            params.workspaceId,
+            params.module,
+            params.recordId,
+            conflictType,
+            JSON.stringify({}),
+            JSON.stringify(params.driveData || {}),
+            JSON.stringify(params.pgData || {}),
+            JSON.stringify(computedFields),
+            driveOpId,
+            params.pgOpId || 'pg_current',
+            params.driveOwnerUid || '',
+            params.pgOwnerUid || '',
+            nowIso,
+          ]
+        );
+        return { created: true, conflict: mapConflictRow(inserted.rows[0]!) };
+      });
+    },
+
+    async recordDrivePullAuditStart(params: {
+      pullId: string;
+      workspaceId: string;
+      actorUid: string;
+      actorRole: string;
+      applyMode: string;
+    }): Promise<void> {
+      const nowIso = new Date(nowMs()).toISOString();
+      await executor.query(
+        `INSERT INTO drive_pull_audits (
+           pull_id, workspace_id, actor_uid, actor_role, apply_mode, status, started_at
+         ) VALUES ($1, $2, $3, $4, $5, 'running', $6::timestamptz)
+         ON CONFLICT (pull_id) DO NOTHING`,
+        [params.pullId, params.workspaceId, params.actorUid, params.actorRole, params.applyMode, nowIso]
+      );
+    },
+
+    async completeDrivePullAudit(params: {
+      pullId: string;
+      status: 'completed' | 'completed_with_errors' | 'failed';
+      collectionsChecked: number;
+      restoredCount: number;
+      skippedIdenticalCount: number;
+      preservedPgCount: number;
+      conflictCount: number;
+      tombstonesPreservedCount: number;
+      errorCount: number;
+      stage1FallbackUsed: boolean;
+      details: Record<string, unknown>;
+      errorMessage?: string | null;
+    }): Promise<void> {
+      const nowIso = new Date(nowMs()).toISOString();
+      await executor.query(
+        `UPDATE drive_pull_audits
+         SET status = $2,
+             collections_checked = $3,
+             restored_count = $4,
+             skipped_identical_count = $5,
+             preserved_pg_count = $6,
+             conflict_count = $7,
+             tombstones_preserved_count = $8,
+             error_count = $9,
+             stage1_fallback_used = $10,
+             details_json = $11::jsonb,
+             error_message = $12,
+             completed_at = $13::timestamptz
+         WHERE pull_id = $1`,
+        [
+          params.pullId,
+          params.status,
+          params.collectionsChecked,
+          params.restoredCount,
+          params.skippedIdenticalCount,
+          params.preservedPgCount,
+          params.conflictCount,
+          params.tombstonesPreservedCount,
+          params.errorCount,
+          params.stage1FallbackUsed,
+          JSON.stringify(params.details || {}),
+          params.errorMessage ?? null,
+          nowIso,
+        ]
+      );
     },
 
     async listWorkspacesDueForArchival(limit = 25): Promise<string[]> {

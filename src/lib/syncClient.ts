@@ -1,5 +1,6 @@
 import type {
   DetailedSyncState,
+  DrivePullResult,
   SyncConflictUiRecord,
   SyncQueueOperation,
   WorkspaceBackupSnapshot,
@@ -2352,6 +2353,60 @@ export class WorkspaceSyncController {
       await this.refreshStatus();
       return { ok: false, message: 'Network error while requesting cloud archive.' };
     }
+  }
+
+  async pullFromGoogleDrive(options?: {
+    applyMode?: 'preview' | 'apply' | 'fill_missing';
+    includeLegacyStage1?: boolean;
+  }): Promise<DrivePullResult> {
+    const headers = await this.opts.getAuthHeaders();
+    if (!headers.Authorization) {
+      throw new Error('Sign in required before pulling from Google Drive.');
+    }
+
+    const resp = await this.fetchImpl(
+      `/api/workspaces/${encodeURIComponent(this.opts.workspaceId)}/sync/drive-pull`,
+      {
+        method: 'POST',
+        headers: {
+          ...headers,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          applyMode: options?.applyMode ?? 'apply',
+          includeLegacyStage1: options?.includeLegacyStage1 ?? true,
+        }),
+      }
+    );
+
+    const data = (await resp.json().catch(() => ({}))) as Partial<DrivePullResult> & {
+      error?: string;
+      code?: string;
+    };
+
+    if (!resp.ok || data.ok === false) {
+      const code = data.code || data.errorCode || '';
+      const message =
+        data.error ||
+        data.errorMessage ||
+        (resp.status === 401 || code === 'DRIVE_RECONNECT_REQUIRED' || data.reconnectRequired
+          ? 'Google Drive authorization expired or was revoked. Please reconnect Google Drive.'
+          : code === 'PULL_IN_PROGRESS'
+            ? 'Another Google Drive pull is already running for this workspace. Please wait a moment.'
+            : code === 'DRIVE_CONNECTION_NOT_READY'
+              ? 'Google Drive is not connected or provisioned yet for this workspace.'
+              : 'Unable to pull CRM data from Google Drive.');
+      throw new Error(message);
+    }
+
+    const pullResult = data as DrivePullResult;
+    const isPreview = (options?.applyMode ?? 'apply') === 'preview';
+    if (!isPreview && (pullResult.restoredCount > 0 || pullResult.conflictCount > 0)) {
+      await this.initializeAndRestore();
+    } else {
+      await this.refreshStatus();
+    }
+    return pullResult;
   }
 
   async applyIncomingSseOperation(op: {

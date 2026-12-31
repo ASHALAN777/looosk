@@ -278,6 +278,7 @@ export function CrmWorkspace() {
     byosSyncPaused,
     byosSyncPausedReason,
     retryingByosSync,
+    pullingFromDrive,
     conflictCopies,
     pendingSyncCount,
     storageQuotaWarning,
@@ -1998,6 +1999,8 @@ export function CrmWorkspace() {
                   byosSyncPaused={byosSyncPaused}
                   byosSyncPausedReason={byosSyncPausedReason}
                   retryingByosSync={retryingByosSync}
+                  pullingFromDrive={pullingFromDrive}
+                  onPullFromGoogleDrive={actions.pullFromGoogleDrive}
                   conflictCopies={conflictCopies}
                   pendingSyncCount={pendingSyncCount}
                   hasUnsyncedChanges={hasUnsyncedChanges}

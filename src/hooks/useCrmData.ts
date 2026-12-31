@@ -236,6 +236,7 @@ import {
   DashboardWidgetId,
   Deal,
   DealStage,
+  DrivePullResult,
   EmailProviderId,
   FIELD_LIMITS,
   HandoverSagaStage,
@@ -1303,6 +1304,10 @@ export interface CrmActions {
     mergedData?: Record<string, unknown>;
   }) => Promise<boolean>;
   triggerArchiveNow: () => Promise<{ ok: boolean; message?: string }>;
+  pullFromGoogleDrive: (options?: {
+    applyMode?: 'preview' | 'apply' | 'fill_missing';
+    includeLegacyStage1?: boolean;
+  }) => Promise<DrivePullResult>;
   refreshSyncState: () => Promise<void>;
   getRecordRevision?: (module: string, recordId: string) => number | undefined;
   authorizeReportExport: () => Promise<boolean>;
@@ -1812,6 +1817,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
   const [byosSyncPaused, setByosSyncPaused] = useState(false);
   const [byosSyncPausedReason, setByosSyncPausedReason] = useState<string | null>(null);
   const [retryingByosSync, setRetryingByosSync] = useState(false);
+  const [pullingFromDrive, setPullingFromDrive] = useState(false);
   const [conflictCopies, setConflictCopies] = useState<ConflictCopyRecord[]>([]);
   const [pendingSyncCount, setPendingSyncCount] = useState(0);
   const [storageQuotaWarning, setStorageQuotaWarning] = useState<StorageQuotaStatus>({
@@ -1852,6 +1858,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
   const remoteAppliedFingerprintsRef = useRef<Set<string>>(new Set());
   const hadConnectedByosRef = useRef(false);
   const byosSyncPausedRef = useRef(false);
+  const pullingFromDriveRef = useRef(false);
   const activeStorageProviderRef = useRef<StorageProviderId>(activeStorageProvider);
   activeStorageProviderRef.current = activeStorageProvider;
   const activeWorkspaceIdRef = useRef<string | null>(activeWorkspaceId);
@@ -14792,6 +14799,70 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     commitAttachmentLinksLocally,
   ]);
 
+  const pullFromGoogleDrive = useCallback<CrmActions['pullFromGoogleDrive']>(
+    async (options) => {
+      assertActivePaidPlan('pull CRM data from Google Drive');
+      if (isDemoMode || !activeWorkspaceId) {
+        throw new Error('Sign in to an active workspace before pulling from Google Drive.');
+      }
+      if (activeStorageProvider !== 'google-drive') {
+        throw new Error('Google Drive is not connected for this workspace.');
+      }
+      if (pullingFromDriveRef.current) {
+        throw new Error('A Google Drive pull is already in progress. Please wait.');
+      }
+      pullingFromDriveRef.current = true;
+      setPullingFromDrive(true);
+      try {
+        let pullResult: DrivePullResult;
+        if (syncControllerRef.current) {
+          pullResult = await syncControllerRef.current.pullFromGoogleDrive(options);
+        } else {
+          const headers = await getAuthRequestHeaders({
+            'X-Workspace-Id': activeWorkspaceId,
+            'Content-Type': 'application/json',
+          });
+          const resp = await fetch(
+            `/api/workspaces/${encodeURIComponent(activeWorkspaceId)}/sync/drive-pull`,
+            {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({
+                applyMode: options?.applyMode ?? 'apply',
+                includeLegacyStage1: options?.includeLegacyStage1 ?? true,
+              }),
+            }
+          );
+          const data = (await resp.json().catch(() => ({}))) as Partial<DrivePullResult> & {
+            error?: string;
+            code?: string;
+          };
+          if (!resp.ok || data.ok === false) {
+            throw new Error(
+              data.error ||
+                data.errorMessage ||
+                'Unable to pull CRM data from Google Drive.'
+            );
+          }
+          pullResult = data as DrivePullResult;
+        }
+
+        const isPreview = (options?.applyMode ?? 'apply') === 'preview';
+        if (!isPreview && (pullResult.restoredCount > 0 || pullResult.conflictCount > 0)) {
+          setHasByosUnsyncedChanges(false);
+          setByosSyncPaused(false);
+          setByosSyncPausedReason(null);
+          await refreshAttachments().catch(() => []);
+        }
+        return pullResult;
+      } finally {
+        pullingFromDriveRef.current = false;
+        setPullingFromDrive(false);
+      }
+    },
+    [assertActivePaidPlan, isDemoMode, activeWorkspaceId, activeStorageProvider, refreshAttachments]
+  );
+
   const fetchAttachmentBlob = useCallback<CrmActions['fetchAttachmentBlob']>(
     async (link, opts) =>
       fetchCrmFileBlob(link, {
@@ -15726,6 +15797,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       completeDepartureHandover,
       resolveSyncConflict,
       triggerArchiveNow,
+      pullFromGoogleDrive,
       refreshSyncState,
       getRecordRevision,
       authorizeReportExport,
@@ -15860,6 +15932,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
       completeDepartureHandover,
       resolveSyncConflict,
       triggerArchiveNow,
+      pullFromGoogleDrive,
       refreshSyncState,
       getRecordRevision,
       authorizeReportExport,
@@ -15971,6 +16044,7 @@ export function useCrmData(options?: { isDemoMode?: boolean }) {
     byosSyncPaused,
     byosSyncPausedReason,
     retryingByosSync,
+    pullingFromDrive,
     teamSettings,
     teamNotifications,
     teamActivity,

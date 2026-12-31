@@ -28,9 +28,14 @@ export type { CloudByosProviderId };
 import type { ByosWorkspaceCoordinator } from './byosExclusivity.ts';
 import {
   createDriveFolderRegistry,
+  DRIVE_FOLDER_MIME,
   type DriveFolderRegistry,
   type DriveProvisioningCheckpoint,
 } from './driveFolderRegistry.ts';
+import {
+  DriveIdentityError,
+  type DriveIdentityRegistry,
+} from './driveIdentityRegistry.ts';
 import {
   DRIVE_FOLDER_NAME,
   extractCanonicalWorkspaceId,
@@ -137,7 +142,46 @@ export interface ServerByosBrokerOptions {
     provider: CloudByosProviderId
   ) => Promise<ByosFileTransport | ServerCloudByosTransport | null>;
   getStage2DriveRepository?: () => WorkspaceDriveRepository | null;
+  getDriveIdentityRegistry?: () => DriveIdentityRegistry | null;
   onNeedsReconnect?: (workspaceId: string, reason: string) => Promise<void>;
+}
+
+export type Stage1ResolutionErrorCode =
+  | 'DRIVE_IDENTITY_MISMATCH'
+  | 'DRIVE_IDENTITY_ROOT_MISSING'
+  | 'DRIVE_IDENTITY_UNAVAILABLE'
+  | 'STAGE1_FOLDER_NOT_FOUND'
+  | 'STAGE1_FOLDER_DUPLICATE'
+  | 'BYOS_DISCONNECTED'
+  | 'BYOS_AUTH_EXPIRED';
+
+export class Stage1TransportResolutionError extends Error {
+  readonly code: Stage1ResolutionErrorCode;
+  readonly category: 'folder_identity' | 'missing_files' | 'auth';
+  readonly details?: Record<string, unknown>;
+
+  constructor(
+    code: Stage1ResolutionErrorCode,
+    message: string,
+    category: 'folder_identity' | 'missing_files' | 'auth' = 'folder_identity',
+    details?: Record<string, unknown>
+  ) {
+    super(message);
+    this.name = 'Stage1TransportResolutionError';
+    this.code = code;
+    this.category = category;
+    this.details = details;
+  }
+}
+
+export interface LegacyStage1TransportResult {
+  provider: CloudByosProviderId;
+  transport: ByosFileTransport;
+  rootFolderId: string;
+  archiveFolderId: string;
+  layoutMode: 'two_level' | 'legacy_three_level';
+  identitySource: 'firestore' | 'folder_registry' | 'postgres_connection';
+  manifestFound: boolean;
 }
 
 export class ByosBrokerError extends Error {
@@ -2569,6 +2613,556 @@ export function createServerByosBroker(options: ServerByosBrokerOptions) {
         email: stored.email ?? null,
         uid: stored.uid,
         tokenRef: resolvedRef,
+      };
+    },
+
+    async resolveLegacyStage1Transport(
+      workspaceId: string
+    ): Promise<LegacyStage1TransportResult | null> {
+      const canonicalWorkspaceId = extractCanonicalWorkspaceId(workspaceId) || workspaceId;
+      const stored = await options.tokenStore
+        .getWorkspaceSharedToken({ workspaceId: canonicalWorkspaceId, provider: 'google-drive' })
+        .catch(() => null);
+      if (!stored) {
+        throw new Stage1TransportResolutionError(
+          'BYOS_DISCONNECTED',
+          'Admin Google Drive is not connected for this workspace.',
+          'auth'
+        );
+      }
+      const accessToken = await refreshCloudAccessToken(stored);
+      if (!accessToken) {
+        throw new Stage1TransportResolutionError(
+          'BYOS_AUTH_EXPIRED',
+          'Admin Google Drive authorization expired. Reconnect Google Drive before recovering Stage 1 archives.',
+          'auth'
+        );
+      }
+
+      const stage2Repo = options.getStage2DriveRepository?.() ?? null;
+      const identityRegistry = options.getDriveIdentityRegistry?.() ?? null;
+
+      let fsIdentity: Awaited<ReturnType<DriveIdentityRegistry['getWorkspaceIdentity']>> = null;
+      if (identityRegistry) {
+        try {
+          fsIdentity = await identityRegistry.getWorkspaceIdentity(canonicalWorkspaceId);
+        } catch (idErr) {
+          if (idErr instanceof DriveIdentityError && idErr.code !== 'DRIVE_IDENTITY_UNAVAILABLE') {
+            throw new Stage1TransportResolutionError(
+              'DRIVE_IDENTITY_MISMATCH',
+              idErr.message,
+              'folder_identity',
+              idErr.details
+            );
+          }
+          // If Firestore is explicitly unavailable while a Stage 1 lookup is attempted,
+          // do NOT silently trust a potentially stale PG root over an unreachable authoritative source.
+          if (idErr instanceof DriveIdentityError && idErr.code === 'DRIVE_IDENTITY_UNAVAILABLE') {
+            throw new Stage1TransportResolutionError(
+              'DRIVE_IDENTITY_UNAVAILABLE',
+              idErr.message,
+              'folder_identity'
+            );
+          }
+          throw idErr;
+        }
+      }
+
+      const [stage2Conn, legacyRecord, stage2Members] = await Promise.all([
+        stage2Repo ? stage2Repo.getConnection(canonicalWorkspaceId).catch(() => null) : Promise.resolve(null),
+        folderRegistry ? folderRegistry.getRecord(canonicalWorkspaceId).catch(() => null) : Promise.resolve(null),
+        stage2Repo
+          ? stage2Repo.listMemberFolders(canonicalWorkspaceId, { includeRevoked: true }).catch(() => [])
+          : Promise.resolve([]),
+      ]);
+
+      // Strict cross-checks: NEVER silently prefer stale PostgreSQL/folderRegistry IDs over Firestore.
+      if (
+        fsIdentity?.rootFolderId &&
+        stage2Conn?.rootFolderId &&
+        fsIdentity.rootFolderId !== stage2Conn.rootFolderId
+      ) {
+        throw new Stage1TransportResolutionError(
+          'DRIVE_IDENTITY_MISMATCH',
+          `PostgreSQL root_folder_id (${stage2Conn.rootFolderId}) disagrees with authoritative Firestore workspaces.rootFolderId (${fsIdentity.rootFolderId}).`,
+          'folder_identity',
+          {
+            scope: 'postgres_vs_firestore_root',
+            firestoreRootFolderId: fsIdentity.rootFolderId,
+            postgresRootFolderId: stage2Conn.rootFolderId,
+          }
+        );
+      }
+      if (
+        fsIdentity?.rootFolderId &&
+        legacyRecord?.rootFolderId &&
+        fsIdentity.rootFolderId !== legacyRecord.rootFolderId
+      ) {
+        throw new Stage1TransportResolutionError(
+          'DRIVE_IDENTITY_MISMATCH',
+          `Folder registry rootFolderId (${legacyRecord.rootFolderId}) disagrees with authoritative Firestore workspaces.rootFolderId (${fsIdentity.rootFolderId}).`,
+          'folder_identity',
+          {
+            scope: 'folder_registry_vs_firestore_root',
+            firestoreRootFolderId: fsIdentity.rootFolderId,
+            folderRegistryRootFolderId: legacyRecord.rootFolderId,
+          }
+        );
+      }
+      if (
+        !fsIdentity?.rootFolderId &&
+        stage2Conn?.rootFolderId &&
+        legacyRecord?.rootFolderId &&
+        stage2Conn.rootFolderId !== legacyRecord.rootFolderId
+      ) {
+        throw new Stage1TransportResolutionError(
+          'DRIVE_IDENTITY_MISMATCH',
+          `PostgreSQL root_folder_id (${stage2Conn.rootFolderId}) disagrees with folder registry rootFolderId (${legacyRecord.rootFolderId}).`,
+          'folder_identity',
+          {
+            scope: 'postgres_vs_folder_registry_root',
+            postgresRootFolderId: stage2Conn.rootFolderId,
+            folderRegistryRootFolderId: legacyRecord.rootFolderId,
+          }
+        );
+      }
+
+      // Authoritative precedence: Firestore -> folderRegistry -> PG connection mirror (never Stage 2 CRM folder).
+      let rootFolderId: string | null = null;
+      let identitySource: LegacyStage1TransportResult['identitySource'] = 'firestore';
+      if (fsIdentity?.rootFolderId) {
+        rootFolderId = fsIdentity.rootFolderId;
+        identitySource = 'firestore';
+      } else if (legacyRecord?.rootFolderId) {
+        rootFolderId = legacyRecord.rootFolderId;
+        identitySource = 'folder_registry';
+      } else if (stage2Conn?.rootFolderId) {
+        rootFolderId = stage2Conn.rootFolderId;
+        identitySource = 'postgres_connection';
+      }
+
+      if (!rootFolderId) {
+        return null;
+      }
+
+      // Never allow Stage 1 recovery to target any Stage 2 Members / Admin_UID / Staff_UID / CRM folder.
+      const forbiddenStage2Ids = new Set<string>();
+      if (stage2Conn?.membersFolderId) forbiddenStage2Ids.add(stage2Conn.membersFolderId);
+      if (fsIdentity?.membersFolderId) forbiddenStage2Ids.add(fsIdentity.membersFolderId);
+      for (const mf of stage2Members) {
+        if (mf.memberRootFolderId) forbiddenStage2Ids.add(mf.memberRootFolderId);
+        if (mf.crmFolderId) forbiddenStage2Ids.add(mf.crmFolderId);
+      }
+      if (legacyRecord?.adminFolderId) forbiddenStage2Ids.add(legacyRecord.adminFolderId);
+      for (const mId of Object.values(legacyRecord?.memberFolderIds || {})) {
+        if (mId) forbiddenStage2Ids.add(mId);
+      }
+
+      if (forbiddenStage2Ids.has(rootFolderId)) {
+        throw new Stage1TransportResolutionError(
+          'DRIVE_IDENTITY_MISMATCH',
+          `Resolved Stage 1 root folder (${rootFolderId}) points to a Stage 2 member/CRM folder. Refusing to treat Stage 2 folder as Stage 1 archive.`,
+          'folder_identity',
+          { rootFolderId }
+        );
+      }
+
+      const authHeaders = { Authorization: `Bearer ${accessToken}` };
+      const getDriveMeta = async (id: string) => {
+        const resp = await serverFetchWithByosRetry(
+          fetchImpl,
+          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(id)}?fields=id,name,mimeType,trashed,parents,modifiedTime,version,headRevisionId`,
+          { headers: authHeaders },
+          { provider: 'google-drive', retryable: true }
+        );
+        if (resp.status === 401) {
+          throw new Stage1TransportResolutionError(
+            'BYOS_AUTH_EXPIRED',
+            'Owner Google Drive session expired while verifying Stage 1 root folder.',
+            'auth'
+          );
+        }
+        if (resp.status === 404) return null;
+        if (!resp.ok) {
+          throw new Error(`Google Drive folder metadata lookup failed (${resp.status}).`);
+        }
+        return (await resp.json()) as {
+          id?: string;
+          name?: string;
+          mimeType?: string;
+          trashed?: boolean;
+          parents?: string[];
+          modifiedTime?: string;
+          version?: string;
+          headRevisionId?: string;
+        };
+      };
+
+      const rootMeta = await getDriveMeta(rootFolderId);
+      if (!rootMeta?.id || rootMeta.trashed || rootMeta.mimeType !== DRIVE_FOLDER_MIME) {
+        throw new Stage1TransportResolutionError(
+          'STAGE1_FOLDER_NOT_FOUND',
+          `Authoritative Stage 1 root folder (${rootFolderId}) is missing, trashed, or not a Google Drive folder.`,
+          'folder_identity',
+          { rootFolderId, identitySource }
+        );
+      }
+
+      const listChildFoldersByName = async (parentId: string, name: string) => {
+        const q = encodeURIComponent(
+          `name='${name.replace(/'/g, "\\'")}' and '${parentId}' in parents and mimeType='${DRIVE_FOLDER_MIME}' and trashed=false`
+        );
+        const resp = await serverFetchWithByosRetry(
+          fetchImpl,
+          `https://www.googleapis.com/drive/v3/files?q=${q}&spaces=drive&fields=files(id,name,mimeType,trashed,parents)&pageSize=10`,
+          { headers: authHeaders },
+          { provider: 'google-drive', retryable: true }
+        );
+        if (resp.status === 401) {
+          throw new Stage1TransportResolutionError(
+            'BYOS_AUTH_EXPIRED',
+            'Owner Google Drive session expired while inspecting Stage 1 layout.',
+            'auth'
+          );
+        }
+        if (!resp.ok) {
+          throw new Error(`Google Drive subfolder discovery failed (${resp.status}).`);
+        }
+        const json = (await resp.json()) as {
+          files?: Array<{ id?: string; name?: string; mimeType?: string; trashed?: boolean; parents?: string[] }>;
+        };
+        return (json.files || []).filter((f) => Boolean(f.id) && !f.trashed);
+      };
+
+      const lookupFileInFolder = async (folderId: string, relPath: string) => {
+        const clean = relPath.replace(/^\/+/, '');
+        const parts = clean.split('/').filter(Boolean);
+        const fileName = parts.pop() || clean;
+        let parentId = folderId;
+        for (const dirName of parts) {
+          // Only allow read-only lookup inside legacy `archive/` nested folder, NEVER `Members/`
+          if (dirName !== 'archive') return null;
+          const dirs = await listChildFoldersByName(parentId, dirName);
+          if (dirs.length !== 1 || !dirs[0]?.id) return null;
+          parentId = dirs[0].id;
+        }
+        if (forbiddenStage2Ids.has(parentId)) {
+          throw new Stage1TransportResolutionError(
+            'DRIVE_IDENTITY_MISMATCH',
+            `Refusing Stage 1 file lookup inside Stage 2 folder (${parentId}).`,
+            'folder_identity',
+            { parentId }
+          );
+        }
+        // Prefer canonical registered Drive file ID when available in folderRegistry
+        if (folderRegistry) {
+          const memberUid = stored.uid || 'workspace';
+          const regEntry =
+            (await folderRegistry
+              .getCanonicalFileId({
+                workspaceId: canonicalWorkspaceId,
+                uid: memberUid,
+                relativePath: clean,
+              })
+              .catch(() => null)) ??
+            (await folderRegistry
+              .getCanonicalFileId({
+                workspaceId: canonicalWorkspaceId,
+                uid: 'workspace',
+                relativePath: clean,
+              })
+              .catch(() => null));
+          if (regEntry?.fileId) {
+            const meta = await getDriveMeta(regEntry.fileId);
+            if (!meta?.id || meta.trashed) {
+              // Registered canonical ID is missing/trashed: NEVER substitute another file by name.
+              return null;
+            }
+            if (Array.isArray(meta.parents) && meta.parents.length > 0 && !meta.parents.includes(parentId)) {
+              throw new Stage1TransportResolutionError(
+                'DRIVE_IDENTITY_MISMATCH',
+                `Registered Stage 1 file ${meta.id} (${clean}) is no longer inside its expected parent folder.`,
+                'folder_identity',
+                { fileId: meta.id, expectedParentId: parentId }
+              );
+            }
+            return {
+              id: meta.id,
+              parentId,
+              fileName,
+              versionToken: meta.headRevisionId || meta.version || meta.modifiedTime,
+              modifiedTime: meta.modifiedTime,
+            };
+          }
+        }
+
+        const q = encodeURIComponent(
+          `name='${fileName.replace(/'/g, "\\'")}' and '${parentId}' in parents and mimeType!='${DRIVE_FOLDER_MIME}' and trashed=false`
+        );
+        const resp = await serverFetchWithByosRetry(
+          fetchImpl,
+          `https://www.googleapis.com/drive/v3/files?q=${q}&spaces=drive&fields=files(id,name,modifiedTime,version,headRevisionId,parents)&pageSize=5`,
+          { headers: authHeaders },
+          { provider: 'google-drive', retryable: true }
+        );
+        if (resp.status === 401) {
+          throw new Stage1TransportResolutionError(
+            'BYOS_AUTH_EXPIRED',
+            'Owner Google Drive session expired while locating Stage 1 archive file.',
+            'auth'
+          );
+        }
+        if (!resp.ok) {
+          throw new Error(`Google Drive Stage 1 file lookup failed (${resp.status}).`);
+        }
+        const json = (await resp.json()) as {
+          files?: Array<{ id?: string; modifiedTime?: string; version?: string; headRevisionId?: string }>;
+        };
+        const matches = (json.files || []).filter((f) => Boolean(f.id));
+        if (matches.length > 1) {
+          throw new Stage1TransportResolutionError(
+            'STAGE1_FOLDER_DUPLICATE',
+            `Multiple (${matches.length}) Stage 1 files named "${fileName}" found inside folder ${parentId}. Refusing ambiguous recovery.`,
+            'folder_identity',
+            { folderId: parentId, fileName, count: matches.length }
+          );
+        }
+        const hit = matches[0];
+        if (!hit?.id) return null;
+        return {
+          id: hit.id,
+          parentId,
+          fileName,
+          versionToken: hit.headRevisionId || hit.version || hit.modifiedTime,
+          modifiedTime: hit.modifiedTime,
+        };
+      };
+
+      const folderHasManifest = async (folderId: string): Promise<boolean> => {
+        const flat = await lookupFileInFolder(folderId, 'crm_manifest.json');
+        if (flat) return true;
+        const legacy = await lookupFileInFolder(folderId, 'archive/manifest.json');
+        return Boolean(legacy);
+      };
+
+      const resolveLegacyWsSubfolder = async (): Promise<string | null> => {
+        const wsSlug = sanitizeWorkspaceFolderSlug(canonicalWorkspaceId);
+        // Prefer canonical legacyRecord.workspaceFolderId when it belongs under rootFolderId
+        if (legacyRecord?.workspaceFolderId) {
+          if (forbiddenStage2Ids.has(legacyRecord.workspaceFolderId)) {
+            throw new Stage1TransportResolutionError(
+              'DRIVE_IDENTITY_MISMATCH',
+              `Legacy workspaceFolderId (${legacyRecord.workspaceFolderId}) points to a Stage 2 member/CRM folder.`,
+              'folder_identity'
+            );
+          }
+          const wsMeta = await getDriveMeta(legacyRecord.workspaceFolderId);
+          if (wsMeta?.id && !wsMeta.trashed && wsMeta.mimeType === DRIVE_FOLDER_MIME) {
+            if (Array.isArray(wsMeta.parents) && wsMeta.parents.length > 0 && !wsMeta.parents.includes(rootFolderId!)) {
+              throw new Stage1TransportResolutionError(
+                'DRIVE_IDENTITY_MISMATCH',
+                `Legacy workspaceFolderId (${wsMeta.id}) is not located beneath verified Stage 1 root folder (${rootFolderId}).`,
+                'folder_identity'
+              );
+            }
+            return wsMeta.id;
+          }
+        }
+        if (!wsSlug) return null;
+        const matches = await listChildFoldersByName(rootFolderId!, wsSlug);
+        if (matches.length > 1) {
+          throw new Stage1TransportResolutionError(
+            'STAGE1_FOLDER_DUPLICATE',
+            `Multiple (${matches.length}) legacy workspace folders named "${wsSlug}" were detected under Stage 1 root ${rootFolderId}. None were deleted or modified.`,
+            'folder_identity',
+            { rootFolderId, folderName: wsSlug, duplicateIds: matches.map((m) => m.id) }
+          );
+        }
+        const candidateId = matches[0]?.id ?? null;
+        if (candidateId && forbiddenStage2Ids.has(candidateId)) {
+          return null;
+        }
+        return candidateId;
+      };
+
+      // Strictly read-only discovery across both historical layouts:
+      //  a) `Veylo CRM/<archive files>` (two_level)
+      //  b) `Veylo CRM/ws_<workspaceId>/<archive files>` (legacy_three_level)
+      const preferThreeLevel =
+        legacyRecord?.hierarchyMode === 'legacy_three_level' || Boolean(legacyRecord?.workspaceFolderId);
+      let archiveFolderId = rootFolderId;
+      let layoutMode: 'two_level' | 'legacy_three_level' = preferThreeLevel
+        ? 'legacy_three_level'
+        : 'two_level';
+      let manifestFound = false;
+
+      if (preferThreeLevel) {
+        const wsFolderId = await resolveLegacyWsSubfolder();
+        if (wsFolderId && (await folderHasManifest(wsFolderId))) {
+          archiveFolderId = wsFolderId;
+          layoutMode = 'legacy_three_level';
+          manifestFound = true;
+        } else if (await folderHasManifest(rootFolderId)) {
+          archiveFolderId = rootFolderId;
+          layoutMode = 'two_level';
+          manifestFound = true;
+        } else if (wsFolderId) {
+          archiveFolderId = wsFolderId;
+          layoutMode = 'legacy_three_level';
+        }
+      } else {
+        if (await folderHasManifest(rootFolderId)) {
+          archiveFolderId = rootFolderId;
+          layoutMode = 'two_level';
+          manifestFound = true;
+        } else {
+          const wsFolderId = await resolveLegacyWsSubfolder();
+          if (wsFolderId && (await folderHasManifest(wsFolderId))) {
+            archiveFolderId = wsFolderId;
+            layoutMode = 'legacy_three_level';
+            manifestFound = true;
+          }
+        }
+      }
+
+      const fileCache = new Map<string, { id: string; parentId: string; versionToken?: string; modifiedTime?: string }>();
+      const cachedLookup = async (relPath: string) => {
+        const clean = relPath.replace(/^\/+/, '');
+        const existing = fileCache.get(clean);
+        if (existing) return existing;
+        const found = await lookupFileInFolder(archiveFolderId, clean);
+        if (found) fileCache.set(clean, found);
+        return found;
+      };
+
+      const rejectReadOnly = () => {
+        throw new ByosTransportError(
+          'read_only',
+          'Stage 1 historical recovery transport is strictly read-only.'
+        );
+      };
+
+      const readOnlyTransport: ServerCloudByosTransport = {
+        providerId: 'google-drive',
+        async listFiles(prefix?: string): Promise<ByosTransportFileEntry[]> {
+          let folderId = archiveFolderId;
+          const cleanPrefix = prefix ? prefix.replace(/^\/+|\/+$/g, '') : '';
+          if (cleanPrefix) {
+            if (cleanPrefix !== 'archive') return [];
+            const dirs = await listChildFoldersByName(archiveFolderId, cleanPrefix);
+            if (dirs.length !== 1 || !dirs[0]?.id) return [];
+            folderId = dirs[0].id;
+          }
+          const q = encodeURIComponent(
+            `'${folderId}' in parents and mimeType!='${DRIVE_FOLDER_MIME}' and trashed=false`
+          );
+          const resp = await serverFetchWithByosRetry(
+            fetchImpl,
+            `https://www.googleapis.com/drive/v3/files?q=${q}&spaces=drive&fields=files(id,name,size,modifiedTime,version)&pageSize=1000`,
+            { headers: authHeaders },
+            { provider: 'google-drive', retryable: true }
+          );
+          if (resp.status === 401) {
+            throw new Stage1TransportResolutionError(
+              'BYOS_AUTH_EXPIRED',
+              'Owner Google Drive session expired.',
+              'auth'
+            );
+          }
+          if (!resp.ok) return [];
+          const json = (await resp.json()) as {
+            files?: Array<{ name?: string; size?: string; modifiedTime?: string; version?: string }>;
+          };
+          const pJoin = cleanPrefix ? `${cleanPrefix}/` : '';
+          return (json.files || [])
+            .filter((f) => Boolean(f.name))
+            .map((f) => ({
+              path: `${pJoin}${f.name}`,
+              sizeBytes: Number(f.size) || 0,
+              modifiedAt: f.modifiedTime,
+              versionToken: f.version || f.modifiedTime,
+            }));
+        },
+        async readFile(relPath: string): Promise<ByosReadResult | null> {
+          const hit = await cachedLookup(relPath);
+          if (!hit) return null;
+          const resp = await serverFetchWithByosRetry(
+            fetchImpl,
+            `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(hit.id)}?alt=media`,
+            { headers: authHeaders },
+            { provider: 'google-drive', retryable: true }
+          );
+          if (resp.status === 404) return null;
+          if (resp.status === 401) {
+            throw new Stage1TransportResolutionError(
+              'BYOS_AUTH_EXPIRED',
+              'Owner Google Drive session expired.',
+              'auth'
+            );
+          }
+          if (!resp.ok) throw new Error(`Google Drive Stage 1 media read failed (${resp.status}).`);
+          return {
+            content: await resp.text(),
+            versionToken: resp.headers.get('ETag') || hit.versionToken,
+            modifiedAt: hit.modifiedTime,
+          };
+        },
+        async writeFileConditional() {
+          return rejectReadOnly();
+        },
+        async deleteFile() {
+          return rejectReadOnly();
+        },
+        async uploadBinaryStream() {
+          return rejectReadOnly();
+        },
+        async downloadBinaryStream({ relativePath }): Promise<ServerBinaryDownloadResult> {
+          if (!relativePath) {
+            throw new ByosTransportError('not_found', 'Relative path required for Stage 1 binary download.');
+          }
+          const hit = await cachedLookup(relativePath);
+          if (!hit) {
+            throw new ByosTransportError('not_found', `Stage 1 archive file not found: ${relativePath}`);
+          }
+          const resp = await serverFetchWithByosRetry(
+            fetchImpl,
+            `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(hit.id)}?alt=media`,
+            { headers: authHeaders },
+            { provider: 'google-drive', retryable: true }
+          );
+          if (resp.status === 401) {
+            throw new Stage1TransportResolutionError(
+              'BYOS_AUTH_EXPIRED',
+              'Owner Google Drive session expired.',
+              'auth'
+            );
+          }
+          if (resp.status === 404) {
+            throw new ByosTransportError('not_found', `Stage 1 archive file missing: ${relativePath}`);
+          }
+          if (!resp.ok) {
+            throw new Error(`Google Drive Stage 1 binary download failed (${resp.status}).`);
+          }
+          return {
+            stream: resp.body,
+            arrayBufferFallback: () => resp.arrayBuffer(),
+            contentType: resp.headers.get('content-type') || undefined,
+            contentLength: Number(resp.headers.get('content-length')) || undefined,
+          };
+        },
+        async deleteBinaryFile() {
+          return rejectReadOnly();
+        },
+      };
+
+      return {
+        provider: 'google-drive',
+        transport: readOnlyTransport,
+        rootFolderId,
+        archiveFolderId,
+        layoutMode,
+        identitySource,
+        manifestFound,
       };
     },
   };

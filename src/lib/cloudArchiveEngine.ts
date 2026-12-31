@@ -24,7 +24,9 @@ import {
 } from './postgresSyncHub.ts';
 import {
   filterSnapshotForCallerVisibility,
+  Stage1TransportResolutionError,
   type CloudByosProviderId,
+  type LegacyStage1TransportResult,
 } from './serverByosBroker.ts';
 import {
   sanitizeConflictForCaller,
@@ -109,6 +111,14 @@ export interface CloudArchiveConnectionBroker {
   resolveActiveCloudConnection(
     workspaceId: string
   ): Promise<{ provider: CloudByosProviderId; transport: ByosFileTransport } | null>;
+  resolveLegacyStage1Transport?(
+    workspaceId: string
+  ): Promise<
+    | ({ provider: CloudByosProviderId; transport: ByosFileTransport } & Partial<
+        Omit<LegacyStage1TransportResult, 'provider' | 'transport'>
+      >)
+    | null
+  >;
   uploadBinaryBuffer(
     transport: ByosFileTransport,
     relativePath: string,
@@ -165,6 +175,42 @@ export const ARCHIVE_SCHEMA_PATH = 'crm_schema_version.json';
 export const ARCHIVE_CHECKSUMS_PATH = 'crm_checksums.json';
 // Strictly read-only fallback path for legacy nested archives during discovery/recovery.
 export const LEGACY_ARCHIVE_MANIFEST_PATH = 'archive/manifest.json';
+
+export interface Stage1ChecksumFailure {
+  path: string;
+  expected?: string;
+  actual?: string;
+  reason: string;
+}
+
+export class Stage1RecoveryError extends Error {
+  readonly code: string;
+  readonly category: 'folder_identity' | 'missing_files' | 'checksum_failure' | 'corrupted';
+  readonly missingFiles: string[];
+  readonly checksumFailures: Stage1ChecksumFailure[];
+  readonly folderIdentityErrors: string[];
+
+  constructor(
+    code: string,
+    category: 'folder_identity' | 'missing_files' | 'checksum_failure' | 'corrupted',
+    message: string,
+    details?: {
+      missingFiles?: string[];
+      checksumFailures?: Stage1ChecksumFailure[];
+      folderIdentityErrors?: string[];
+    }
+  ) {
+    super(message);
+    this.name = 'Stage1RecoveryError';
+    this.code = code;
+    this.category = category;
+    this.missingFiles = details?.missingFiles ? [...details.missingFiles] : [];
+    this.checksumFailures = details?.checksumFailures ? [...details.checksumFailures] : [];
+    this.folderIdentityErrors = details?.folderIdentityErrors
+      ? [...details.folderIdentityErrors]
+      : [];
+  }
+}
 
 function sha256Buffer(buf: Uint8Array | Buffer | string): string {
   return crypto.createHash('sha256').update(buf).digest('hex');
@@ -1555,6 +1601,494 @@ export function createCloudArchiveEngine(options: CloudArchiveEngineOptions) {
         pendingRecords: visiblePendingRecords,
         openConflicts: visibleFullConflicts,
         cloudError,
+      };
+    },
+
+    async loadVerifiedStage1RecoverySnapshot(workspaceId: string): Promise<{
+      source: 'stage1_archive' | 'stage1_archive_collections' | 'stage1_partitioned';
+      manifestVersion: number;
+      watermarkSeq: number;
+      snapshot: WorkspaceBackupSnapshot;
+      customRoles: CompanyCustomRole[];
+      tombstones: CompleteWorkspaceArchiveDocument['tombstones'];
+      archiveId?: string;
+      manifestChecksum?: string;
+      manifestSha256MatchedPg?: boolean | null;
+      collectionFallbackUsed?: boolean;
+      verifiedFilesCount?: number;
+      layoutMode?: 'two_level' | 'legacy_three_level';
+      identitySource?: 'firestore' | 'folder_registry' | 'postgres_connection';
+    } | null> {
+      const pgArchive = (await options.syncHub.getLatestVerifiedArchiveSummary?.(workspaceId)) ?? null;
+      const hasPgVerifiedArchive = Boolean(pgArchive && pgArchive.recordCount > 0);
+
+      let legacyConn:
+        | ({ provider: CloudByosProviderId; transport: ByosFileTransport } & Partial<
+            Omit<LegacyStage1TransportResult, 'provider' | 'transport'>
+          >)
+        | null = null;
+
+      if (typeof options.cloudBroker.resolveLegacyStage1Transport === 'function') {
+        try {
+          legacyConn = await options.cloudBroker.resolveLegacyStage1Transport(workspaceId);
+        } catch (err) {
+          if (err instanceof Stage1RecoveryError) throw err;
+          if (err instanceof Stage1TransportResolutionError) {
+            const cat =
+              err.category === 'missing_files' ? 'missing_files' : 'folder_identity';
+            throw new Stage1RecoveryError(err.code, cat, err.message, {
+              folderIdentityErrors: cat === 'folder_identity' ? [err.message] : [],
+              missingFiles:
+                cat === 'missing_files' ? [String(err.details?.missingPath || 'Stage 1 folder')] : [],
+            });
+          }
+          const msg = err instanceof Error ? err.message : String(err);
+          throw new Stage1RecoveryError(
+            'STAGE1_ROOT_RESOLUTION_FAILED',
+            'folder_identity',
+            msg,
+            { folderIdentityErrors: [msg] }
+          );
+        }
+      } else {
+        // Legacy fallback ONLY when resolveLegacyStage1Transport is unavailable AND workspace is not Stage 2.
+        const isStage2 = await options.syncHub.isStage2Workspace(workspaceId);
+        if (!isStage2) {
+          legacyConn = await options.cloudBroker.resolveActiveCloudConnection(workspaceId);
+        }
+      }
+
+      if (!legacyConn || legacyConn.provider !== 'google-drive') {
+        if (hasPgVerifiedArchive) {
+          const msg = `PostgreSQL records verified historical archive ${pgArchive!.archiveId} (${pgArchive!.recordCount} records, watermark seq ${pgArchive!.watermarkSeq}), but the Stage 1 Google Drive root folder could not be resolved.`;
+          throw new Stage1RecoveryError('STAGE1_ROOT_UNRESOLVED', 'folder_identity', msg, {
+            folderIdentityErrors: [msg],
+          });
+        }
+        return null;
+      }
+
+      let manifest: CloudArchiveManifest | null = null;
+      try {
+        manifest = await readVerifiedCloudManifest(legacyConn.transport, workspaceId);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new Stage1RecoveryError(
+          'STAGE1_MANIFEST_INVALID',
+          'checksum_failure',
+          msg,
+          { checksumFailures: [{ path: ARCHIVE_MANIFEST_PATH, reason: msg }] }
+        );
+      }
+
+      if (!manifest) {
+        if (hasPgVerifiedArchive) {
+          const msg = `PostgreSQL records verified historical archive ${pgArchive!.archiveId} (${pgArchive!.recordCount} records, watermark seq ${pgArchive!.watermarkSeq}), but ${ARCHIVE_MANIFEST_PATH} was not found in the resolved Stage 1 Google Drive folder.`;
+          throw new Stage1RecoveryError('STAGE1_ARCHIVE_NOT_FOUND', 'missing_files', msg, {
+            missingFiles: [ARCHIVE_MANIFEST_PATH],
+          });
+        }
+        const partitioned = await loadPartitionedWorkspace(legacyConn.transport, workspaceId).catch(
+          () => null
+        );
+        if (!partitioned) return null;
+        return {
+          source: 'stage1_partitioned',
+          manifestVersion: 0,
+          watermarkSeq: 0,
+          snapshot: partitioned.snapshot,
+          customRoles: [],
+          tombstones: [],
+          layoutMode: legacyConn.layoutMode,
+          identitySource: legacyConn.identitySource,
+        };
+      }
+
+      const missingFiles: string[] = [];
+      const checksumFailures: Stage1ChecksumFailure[] = [];
+      let verifiedFilesCount = 1; // crm_manifest.json verified
+
+      // Cross-check PostgreSQL sync_archives.manifest_sha256 when matching archiveId or manifestVersion
+      let manifestSha256MatchedPg: boolean | null = null;
+      if (
+        pgArchive &&
+        pgArchive.manifestSha256 &&
+        (pgArchive.archiveId === manifest.archiveId ||
+          pgArchive.manifestVersion === manifest.manifestVersion)
+      ) {
+        if (pgArchive.manifestSha256 === manifest.manifestChecksum) {
+          manifestSha256MatchedPg = true;
+        } else {
+          manifestSha256MatchedPg = false;
+          checksumFailures.push({
+            path: ARCHIVE_MANIFEST_PATH,
+            expected: pgArchive.manifestSha256,
+            actual: manifest.manifestChecksum,
+            reason: `Manifest checksum does not match PostgreSQL sync_archives.manifest_sha256 for ${pgArchive.archiveId}.`,
+          });
+        }
+      }
+
+      // 1. Validate required crm_schema_version.json
+      const schemaPath = manifest.schemaPath || ARCHIVE_SCHEMA_PATH;
+      try {
+        const schemaRead = await legacyConn.transport.readFile(schemaPath);
+        if (!schemaRead) {
+          missingFiles.push(schemaPath);
+        } else {
+          const parsedSchema = JSON.parse(schemaRead.content) as Record<string, unknown>;
+          if (
+            !parsedSchema ||
+            parsedSchema.workspaceId !== workspaceId ||
+            Number(parsedSchema.schemaVersion || 0) !== Number(manifest.schemaVersion)
+          ) {
+            checksumFailures.push({
+              path: schemaPath,
+              expected: `workspaceId=${workspaceId}, schemaVersion=${manifest.schemaVersion}`,
+              actual: `workspaceId=${String(parsedSchema?.workspaceId ?? '')}, schemaVersion=${String(parsedSchema?.schemaVersion ?? '')}`,
+              reason: 'Schema version metadata workspaceId or schemaVersion mismatch.',
+            });
+          } else {
+            verifiedFilesCount += 1;
+          }
+        }
+      } catch (err) {
+        checksumFailures.push({
+          path: schemaPath,
+          reason: err instanceof Error ? err.message : 'Unable to parse schema metadata JSON.',
+        });
+      }
+
+      // 2. Validate required crm_checksums.json
+      const checksumsPath = manifest.checksumsPath || ARCHIVE_CHECKSUMS_PATH;
+      let checksumsDoc: ArchiveChecksumsFile | null = null;
+      try {
+        const checksumsRead = await legacyConn.transport.readFile(checksumsPath);
+        if (!checksumsRead) {
+          missingFiles.push(checksumsPath);
+        } else {
+          const actualChecksumsSha = sha256Buffer(Buffer.from(checksumsRead.content, 'utf8'));
+          if (manifest.checksumsSha256 && actualChecksumsSha !== manifest.checksumsSha256) {
+            checksumFailures.push({
+              path: checksumsPath,
+              expected: manifest.checksumsSha256,
+              actual: actualChecksumsSha,
+              reason: 'crm_checksums.json SHA-256 does not match manifest.checksumsSha256.',
+            });
+          } else {
+            const parsedChecksums = JSON.parse(checksumsRead.content) as ArchiveChecksumsFile;
+            if (
+              !parsedChecksums ||
+              parsedChecksums.workspaceId !== workspaceId ||
+              parsedChecksums.archiveId !== manifest.archiveId ||
+              !parsedChecksums.files ||
+              typeof parsedChecksums.files !== 'object'
+            ) {
+              checksumFailures.push({
+                path: checksumsPath,
+                expected: `workspaceId=${workspaceId}, archiveId=${manifest.archiveId}`,
+                actual: `workspaceId=${String(parsedChecksums?.workspaceId ?? '')}, archiveId=${String(parsedChecksums?.archiveId ?? '')}`,
+                reason: 'Checksums metadata does not match manifest workspaceId or archiveId.',
+              });
+            } else {
+              checksumsDoc = parsedChecksums;
+              verifiedFilesCount += 1;
+            }
+          }
+        }
+      } catch (err) {
+        checksumFailures.push({
+          path: checksumsPath,
+          reason: err instanceof Error ? err.message : 'Unable to parse checksums JSON.',
+        });
+      }
+
+      // 3. Validate ALL 14 *_data.jsonl.gz collection files
+      const reconstructedCollections = new Map<string, Array<Record<string, unknown>>>();
+      let reconstructedTotalRecords = 0;
+
+      for (const modName of ARCHIVE_MODULES) {
+        const modPath = manifest.modulePaths?.[modName] || `${modName}_data.jsonl.gz`;
+        const entry = checksumsDoc?.files?.[modPath];
+        if (checksumsDoc && !entry) {
+          checksumFailures.push({
+            path: modPath,
+            reason: `Missing checksum entry for collection ${modName} in ${checksumsPath}.`,
+          });
+          continue;
+        }
+        let gzBytes: Uint8Array | null = null;
+        try {
+          gzBytes = await options.cloudBroker.downloadBinaryBuffer(legacyConn.transport, modPath);
+        } catch (err) {
+          checksumFailures.push({
+            path: modPath,
+            reason: err instanceof Error ? err.message : `Failed to download ${modPath}.`,
+          });
+          continue;
+        }
+        if (!gzBytes) {
+          missingFiles.push(modPath);
+          continue;
+        }
+
+        const actualGzSha = sha256Buffer(gzBytes);
+        if (entry) {
+          if (actualGzSha !== entry.gzipSha256) {
+            checksumFailures.push({
+              path: modPath,
+              expected: entry.gzipSha256,
+              actual: actualGzSha,
+              reason: 'Compressed gzip SHA-256 checksum mismatch.',
+            });
+            continue;
+          }
+          if (
+            typeof entry.compressedBytes === 'number' &&
+            gzBytes.byteLength !== entry.compressedBytes
+          ) {
+            checksumFailures.push({
+              path: modPath,
+              expected: String(entry.compressedBytes),
+              actual: String(gzBytes.byteLength),
+              reason: 'Compressed byte size mismatch.',
+            });
+            continue;
+          }
+        }
+
+        let gunzipped: Buffer;
+        try {
+          gunzipped = gunzipSync(gzBytes);
+        } catch {
+          checksumFailures.push({
+            path: modPath,
+            reason: `Unable to decompress gzipped collection file ${modPath}.`,
+          });
+          continue;
+        }
+
+        if (entry) {
+          const actualRawSha = sha256Buffer(gunzipped);
+          if (actualRawSha !== entry.uncompressedSha256) {
+            checksumFailures.push({
+              path: modPath,
+              expected: entry.uncompressedSha256,
+              actual: actualRawSha,
+              reason: 'Uncompressed SHA-256 checksum mismatch.',
+            });
+            continue;
+          }
+          if (
+            typeof entry.uncompressedBytes === 'number' &&
+            gunzipped.byteLength !== entry.uncompressedBytes
+          ) {
+            checksumFailures.push({
+              path: modPath,
+              expected: String(entry.uncompressedBytes),
+              actual: String(gunzipped.byteLength),
+              reason: 'Uncompressed byte size mismatch.',
+            });
+            continue;
+          }
+        }
+
+        const text = gunzipped.toString('utf8');
+        const items: Array<Record<string, unknown>> = [];
+        let parseFailed = false;
+        if (text.length > 0) {
+          const lines = text.split('\n');
+          for (let i = 0; i < lines.length; i++) {
+            const trimmed = lines[i]!.trim();
+            if (!trimmed) continue;
+            try {
+              const parsed = JSON.parse(trimmed);
+              if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                throw new Error('Expected JSON object per line.');
+              }
+              items.push(parsed as Record<string, unknown>);
+            } catch (err) {
+              parseFailed = true;
+              checksumFailures.push({
+                path: modPath,
+                reason: `Invalid JSONL record at line ${i + 1}: ${err instanceof Error ? err.message : String(err)}`,
+              });
+              break;
+            }
+          }
+        }
+        if (parseFailed) continue;
+
+        if (entry && typeof entry.recordCount === 'number' && items.length !== entry.recordCount) {
+          checksumFailures.push({
+            path: modPath,
+            expected: String(entry.recordCount),
+            actual: String(items.length),
+            reason: `Record count mismatch vs ${checksumsPath}.`,
+          });
+          continue;
+        }
+        const manifestModCount = manifest.counts?.modules?.[modName];
+        if (typeof manifestModCount === 'number' && items.length !== manifestModCount) {
+          checksumFailures.push({
+            path: modPath,
+            expected: String(manifestModCount),
+            actual: String(items.length),
+            reason: 'Record count mismatch vs manifest.counts.modules.',
+          });
+          continue;
+        }
+
+        reconstructedCollections.set(modName, items);
+        reconstructedTotalRecords += items.length;
+        verifiedFilesCount += 1;
+      }
+
+      // 4. Validate snapshot file (crm_snapshot_vNNN.json.gz)
+      const snapshotPath = manifest.snapshotPath;
+      let verifiedDoc: CompleteWorkspaceArchiveDocument | null = null;
+      let snapshotErrorReason: string | null = null;
+      let snapshotMissing = false;
+
+      try {
+        const snapBytes = await options.cloudBroker.downloadBinaryBuffer(
+          legacyConn.transport,
+          snapshotPath
+        );
+        if (!snapBytes) {
+          snapshotMissing = true;
+          snapshotErrorReason = `Missing cloud archive snapshot at ${snapshotPath}.`;
+        } else {
+          const gzHash = sha256Buffer(snapBytes);
+          const snapEntry = checksumsDoc?.files?.[snapshotPath];
+          if (gzHash !== manifest.snapshotSha256) {
+            snapshotErrorReason = `Cloud snapshot gzip checksum mismatch at ${snapshotPath}.`;
+          } else if (snapEntry && gzHash !== snapEntry.gzipSha256) {
+            snapshotErrorReason = `Cloud snapshot gzip checksum mismatch vs ${checksumsPath}.`;
+          } else {
+            let jsonText: string;
+            try {
+              const rawBuf = gunzipSync(snapBytes);
+              if (snapEntry && sha256Buffer(rawBuf) !== snapEntry.uncompressedSha256) {
+                throw new Error('Snapshot uncompressed SHA-256 mismatch.');
+              }
+              jsonText = rawBuf.toString('utf8');
+            } catch (err) {
+              throw new Error(
+                err instanceof Error ? err.message : 'Unable to decompress gzipped cloud snapshot.'
+              );
+            }
+            const parsedDoc = JSON.parse(jsonText) as CompleteWorkspaceArchiveDocument;
+            if (
+              !parsedDoc ||
+              parsedDoc.workspaceId !== workspaceId ||
+              parsedDoc.schemaVersion !== 2 ||
+              parsedDoc.archiveId !== manifest.archiveId
+            ) {
+              snapshotErrorReason = 'Cloud snapshot metadata does not match manifest.';
+            } else {
+              verifiedDoc = parsedDoc;
+              verifiedFilesCount += 1;
+            }
+          }
+        }
+      } catch (err) {
+        snapshotErrorReason = err instanceof Error ? err.message : String(err);
+      }
+
+      // Fail closed if ANY metadata or collection file failed validation
+      if (missingFiles.length > 0 || checksumFailures.length > 0) {
+        if (snapshotMissing) missingFiles.push(snapshotPath);
+        else if (snapshotErrorReason) {
+          checksumFailures.push({ path: snapshotPath, reason: snapshotErrorReason });
+        }
+        const summaryParts: string[] = [];
+        if (missingFiles.length > 0) {
+          summaryParts.push(`Missing files (${missingFiles.length}): ${missingFiles.join(', ')}`);
+        }
+        if (checksumFailures.length > 0) {
+          summaryParts.push(
+            `Checksum/integrity failures (${checksumFailures.length}): ${checksumFailures
+              .map((f) => `${f.path} (${f.reason})`)
+              .join('; ')}`
+          );
+        }
+        throw new Stage1RecoveryError(
+          missingFiles.length > 0 && checksumFailures.length === 0
+            ? 'STAGE1_FILES_MISSING'
+            : 'STAGE1_CHECKSUM_FAILED',
+          missingFiles.length > 0 && checksumFailures.length === 0
+            ? 'missing_files'
+            : 'checksum_failure',
+          `Stage 1 archive verification failed for ${manifest.archiveId}. ${summaryParts.join(' | ')}`,
+          { missingFiles, checksumFailures }
+        );
+      }
+
+      // Full happy path: snapshot + schema + checksums + all 14 collections verified
+      if (verifiedDoc) {
+        return {
+          source: 'stage1_archive',
+          manifestVersion: manifest.manifestVersion,
+          watermarkSeq: manifest.watermarkSeq,
+          snapshot: verifiedDoc.snapshot,
+          customRoles: verifiedDoc.customRoles || [],
+          tombstones: verifiedDoc.tombstones || [],
+          archiveId: manifest.archiveId,
+          manifestChecksum: manifest.manifestChecksum,
+          manifestSha256MatchedPg,
+          collectionFallbackUsed: false,
+          verifiedFilesCount,
+          layoutMode: legacyConn.layoutMode,
+          identitySource: legacyConn.identitySource,
+        };
+      }
+
+      // Safe collection-file recovery fallback: ONLY snapshot is missing/corrupt,
+      // while manifest, schema, checksums, and ALL 14 *_data.jsonl.gz files passed 100% validation.
+      const expectedTotal = manifest.counts?.totalActiveRecords;
+      if (typeof expectedTotal === 'number' && reconstructedTotalRecords !== expectedTotal) {
+        const snapFail: Stage1ChecksumFailure[] = [];
+        const missList: string[] = [];
+        if (snapshotMissing) missList.push(snapshotPath);
+        else if (snapshotErrorReason) {
+          snapFail.push({ path: snapshotPath, reason: snapshotErrorReason });
+        }
+        snapFail.push({
+          path: ARCHIVE_MANIFEST_PATH,
+          expected: String(expectedTotal),
+          actual: String(reconstructedTotalRecords),
+          reason: 'Reconstructed collection record count does not match manifest.counts.totalActiveRecords.',
+        });
+        throw new Stage1RecoveryError(
+          'STAGE1_COLLECTION_FALLBACK_COUNT_MISMATCH',
+          'checksum_failure',
+          `Stage 1 snapshot failed (${snapshotErrorReason}) and collection fallback total mismatch (${reconstructedTotalRecords} vs ${expectedTotal}).`,
+          { missingFiles: missList, checksumFailures: snapFail }
+        );
+      }
+
+      const fallbackSnap = createEmptyWorkspaceSnapshot(workspaceId, manifest.createdAt || new Date(nowMs()).toISOString());
+      for (const col of PARTITIONED_COLLECTIONS) {
+        const rows = reconstructedCollections.get(col) ?? [];
+        (fallbackSnap as unknown as Record<string, unknown>)[col] = rows;
+      }
+      const fallbackCustomRoles = (reconstructedCollections.get('customRoles') ?? []) as unknown as CompanyCustomRole[];
+
+      return {
+        source: 'stage1_archive_collections',
+        manifestVersion: manifest.manifestVersion,
+        watermarkSeq: manifest.watermarkSeq,
+        snapshot: fallbackSnap,
+        customRoles: fallbackCustomRoles,
+        tombstones: [],
+        archiveId: manifest.archiveId,
+        manifestChecksum: manifest.manifestChecksum,
+        manifestSha256MatchedPg,
+        collectionFallbackUsed: true,
+        verifiedFilesCount,
+        layoutMode: legacyConn.layoutMode,
+        identitySource: legacyConn.identitySource,
       };
     },
   };

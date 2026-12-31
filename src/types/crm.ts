@@ -2032,5 +2032,91 @@ export interface AuthoritativeSeatBreakdown {
   isPlanActive: boolean;
 }
 
+export interface DrivePullCollectionSummary {
+  ownerUid: string;
+  collection: string;
+  source:
+    | 'stage2_parquet_jsonl'
+    | 'stage2_shared'
+    | 'stage1_archive'
+    | 'stage1_archive_collections'
+    | 'stage1_partitioned';
+  manifestFileId?: string | null;
+  checkedCount: number;
+  restoredCount: number;
+  skippedIdenticalCount: number;
+  preservedPostgresCount: number;
+  conflictCount: number;
+  tombstonesPreservedCount: number;
+  error?: string;
+}
+
+export interface DrivePullResult {
+  ok?: boolean;
+  pullId: string;
+  workspaceId: string;
+  actorUid: string;
+  actorRole: 'company_admin' | 'company_staff';
+  scope: 'workspace' | 'member_and_shared';
+  applyMode: 'preview' | 'apply';
+  checkedAt: string;
+  upToDate: boolean;
+  collectionsChecked: number;
+  restoredCount: number;
+  skippedIdenticalCount: number;
+  preservedPostgresCount: number;
+  conflictCount: number;
+  tombstonesPreservedCount: number;
+  stage1FallbackUsed: boolean;
+  collections: DrivePullCollectionSummary[];
+  onlyInDrive: Array<{
+    module: string;
+    recordId: string;
+    ownerUid: string;
+    driveRevision: number;
+  }>;
+  onlyInPostgres: Array<{
+    module: string;
+    recordId: string;
+    ownerUid: string;
+    pgRevision: number;
+  }>;
+  newerInDrive: Array<{
+    module: string;
+    recordId: string;
+    ownerUid: string;
+    driveRevision: number;
+    pgRevision: number;
+  }>;
+  newerInPostgres: Array<{
+    module: string;
+    recordId: string;
+    ownerUid: string;
+    driveRevision: number;
+    pgRevision: number;
+  }>;
+  errors: Array<{
+    ownerUid: string;
+    collection: string;
+    error: string;
+  }>;
+  missingFiles?: string[];
+  checksumFailures?: Array<{
+    path: string;
+    expected?: string;
+    actual?: string;
+    reason: string;
+  }>;
+  folderIdentityErrors?: string[];
+  verifiedArchiveExists?: boolean;
+  stage1ArchiveId?: string | null;
+  stage1CollectionFallbackUsed?: boolean;
+  stage1ScheduledForStage2Count?: number;
+  stage1VerifiedFilesCount?: number;
+  reconnectRequired?: boolean;
+  errorCode?: string;
+  errorMessage?: string;
+}
+
 
 

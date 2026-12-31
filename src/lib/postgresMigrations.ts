@@ -422,6 +422,34 @@ export const POSTGRES_SYNC_MIGRATIONS: readonly PostgresMigrationDefinition[] = 
         ADD COLUMN IF NOT EXISTS other_collections_folder_id TEXT`,
     ],
   },
+  {
+    version: 8,
+    name: '008_drive_pull_audits',
+    statements: [
+      `CREATE TABLE IF NOT EXISTS drive_pull_audits (
+        pull_id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        actor_uid TEXT NOT NULL,
+        actor_role TEXT NOT NULL,
+        apply_mode TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'running',
+        collections_checked INTEGER NOT NULL DEFAULT 0,
+        restored_count INTEGER NOT NULL DEFAULT 0,
+        skipped_identical_count INTEGER NOT NULL DEFAULT 0,
+        preserved_pg_count INTEGER NOT NULL DEFAULT 0,
+        conflict_count INTEGER NOT NULL DEFAULT 0,
+        tombstones_preserved_count INTEGER NOT NULL DEFAULT 0,
+        error_count INTEGER NOT NULL DEFAULT 0,
+        stage1_fallback_used BOOLEAN NOT NULL DEFAULT FALSE,
+        details_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+        error_message TEXT,
+        started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        completed_at TIMESTAMPTZ
+      )`,
+      `CREATE INDEX IF NOT EXISTS idx_drive_pull_audits_ws_started
+        ON drive_pull_audits (workspace_id, started_at DESC)`,
+    ],
+  },
 ];
 
 export async function runPostgresSyncMigrations(
@@ -497,6 +525,7 @@ export const REQUIRED_SYNC_TABLES = [
   'workspace_drive_files',
   'workspace_drive_collection_sync',
   'oauth_pending_states',
+  'drive_pull_audits',
 ] as const;
 
 export interface PostgresMigrationStatus {

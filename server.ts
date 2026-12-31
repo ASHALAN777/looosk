@@ -2449,6 +2449,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       tokenStore: googleByosTokenStore,
     });
   let workspaceDriveRepositoryRef: WorkspaceDriveRepository | null = null;
+  let driveIdentityRegistryRef: DriveIdentityRegistry | null = null;
   const serverByosBroker =
     options.byosBroker ??
     createServerByosBroker({
@@ -2457,6 +2458,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
       oauthFetch: oauthFetchImpl,
       getOAuthCreds,
       getStage2DriveRepository: () => workspaceDriveRepositoryRef,
+      getDriveIdentityRegistry: () => driveIdentityRegistryRef,
       onNeedsReconnect: async (wsId, reason) => {
         if (workspaceDriveRepositoryRef) {
           await workspaceDriveRepositoryRef
@@ -2558,6 +2560,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
 
   const driveIdentityRegistry: DriveIdentityRegistry =
     options.driveIdentityRegistry ?? createFirebaseAdminDriveIdentityRegistry();
+  driveIdentityRegistryRef = driveIdentityRegistry;
 
   const workspaceDriveProvisioner =
     options.workspaceDriveProvisioner ??
@@ -2765,6 +2768,9 @@ export async function createApp(options: CreateAppOptions = {}): Promise<express
           nowMs: options.syncClock,
           redisLock: archiveRedisLock,
           identityRegistry: driveIdentityRegistry,
+          loadStage1ArchiveSnapshot: cloudArchiveEngine
+            ? (wsId) => cloudArchiveEngine.loadVerifiedStage1RecoverySnapshot(wsId)
+            : undefined,
         })
       : null;
 

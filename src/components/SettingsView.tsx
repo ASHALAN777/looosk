@@ -107,6 +107,7 @@ import {
   DEFAULT_PIPELINES,
   DEFAULT_PIPELINE_STAGES,
   Deal,
+  DrivePullResult,
   EmailProviderId,
   EmailSenderAccountPublic,
   FIELD_LIMITS,
@@ -161,6 +162,8 @@ interface SettingsViewProps {
   byosSyncPaused?: boolean;
   byosSyncPausedReason?: string | null;
   retryingByosSync?: boolean;
+  pullingFromDrive?: boolean;
+  onPullFromGoogleDrive?: CrmActions['pullFromGoogleDrive'];
   conflictCopies?: ConflictCopyRecord[];
   pendingSyncCount?: number;
   hasUnsyncedChanges?: boolean;
@@ -246,6 +249,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   byosSyncPaused = false,
   byosSyncPausedReason = null,
   retryingByosSync = false,
+  pullingFromDrive = false,
+  onPullFromGoogleDrive,
   conflictCopies = [],
   pendingSyncCount = 0,
   hasUnsyncedChanges = false,
@@ -478,6 +483,67 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
   const [deleteForfeitAck, setDeleteForfeitAck] = useState(false);
   const [conflictBusyId, setConflictBusyId] = useState<string | null>(null);
+  const [drivePullConfirmOpen, setDrivePullConfirmOpen] = useState(false);
+  const [drivePullIncludeStage1, setDrivePullIncludeStage1] = useState(true);
+  const [drivePullBusy, setDrivePullBusy] = useState(false);
+  const [drivePullResult, setDrivePullResult] = useState<DrivePullResult | null>(null);
+  const [drivePullError, setDrivePullError] = useState<string | null>(null);
+  const drivePullInFlightRef = useRef(false);
+
+  const isPullingGoogleDrive = Boolean(pullingFromDrive || drivePullBusy);
+  const executeDrivePull = onPullFromGoogleDrive ?? actions.pullFromGoogleDrive;
+
+  const handleExecuteDrivePull = async (applyMode: 'preview' | 'apply') => {
+    if (isDemoMode) {
+      onRequireAuth?.('Pull from Google Drive');
+      return;
+    }
+    if (workspaceLocked || isPullingGoogleDrive || drivePullInFlightRef.current) return;
+    drivePullInFlightRef.current = true;
+    setDrivePullError(null);
+    setIntegrationError(null);
+    setDrivePullBusy(true);
+    try {
+      const pullRes = await executeDrivePull({
+        applyMode,
+        includeLegacyStage1: drivePullIncludeStage1,
+      });
+      setDrivePullResult(pullRes);
+      if (applyMode === 'apply') {
+        setDrivePullConfirmOpen(false);
+      }
+      const hasPullIssues =
+        pullRes.errors.length > 0 ||
+        (pullRes.missingFiles?.length ?? 0) > 0 ||
+        (pullRes.checksumFailures?.length ?? 0) > 0 ||
+        (pullRes.folderIdentityErrors?.length ?? 0) > 0 ||
+        Boolean(pullRes.verifiedArchiveExists && !pullRes.stage1FallbackUsed && drivePullIncludeStage1);
+      if (hasPullIssues) {
+        setIntegrationError(
+          pullRes.errorMessage ||
+            pullRes.errors[0]?.error ||
+            'Google Drive Pull completed with recovery errors. Review the details below.'
+        );
+      } else if (pullRes.upToDate) {
+        setIntegrationNotice('Google Drive Pull complete — PostgreSQL is already up to date.');
+      } else if (applyMode === 'preview') {
+        setIntegrationNotice(
+          `Preview ready: ${pullRes.onlyInDrive.length} record(s) found only in Google Drive and ${pullRes.newerInDrive.length} diverging update(s).`
+        );
+      } else {
+        setIntegrationNotice(
+          `Pulled from Google Drive: ${pullRes.restoredCount} restored, ${pullRes.skippedIdenticalCount} already existing, ${pullRes.conflictCount} conflict(s) flagged.`
+        );
+      }
+    } catch (err) {
+      setDrivePullError(
+        err instanceof Error ? err.message : 'Unable to pull CRM data from Google Drive.'
+      );
+    } finally {
+      drivePullInFlightRef.current = false;
+      setDrivePullBusy(false);
+    }
+  };
 
   // Authoritative server BYOS exclusivity status + safety dialog state
   const [serverByosStatus, setServerByosStatus] = useState<{
@@ -1444,13 +1510,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
               </div>
 
-              {allowStorageManagement && (
+              {(allowStorageManagement ||
+                (!isDemoMode &&
+                  !workspaceLocked &&
+                  provider.id === 'google-drive' &&
+                  isActive)) && (
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  {isActive ? (
+                  {allowStorageManagement && isActive ? (
                     <>
                       <button
                         type="button"
-                        disabled={workspaceLocked || busy || retryingByosSync}
+                        disabled={workspaceLocked || busy || retryingByosSync || isPullingGoogleDrive}
                         data-testid={`connect-${provider.id}-btn`}
                         onClick={() =>
                           void (onRetryByosSync ? onRetryByosSync() : handleStorageAction(provider.id, 'connect'))
@@ -1459,9 +1529,28 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       >
                         {retryingByosSync || busy ? 'Syncing...' : 'Sync Now'}
                       </button>
+                      {provider.id === 'google-drive' && !isDemoMode && (
+                        <button
+                          type="button"
+                          disabled={workspaceLocked || busy || retryingByosSync || isPullingGoogleDrive}
+                          data-testid="pull-google-drive-btn"
+                          onClick={() => {
+                            setDrivePullError(null);
+                            setDrivePullConfirmOpen(true);
+                          }}
+                          className="h-9 px-3 text-xs font-medium text-slate-800 dark:text-slate-100 bg-white dark:bg-[#161F30] border border-slate-300 dark:border-[#334155] hover:bg-slate-100 dark:hover:bg-[#1E293B] disabled:opacity-50 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          {isPullingGoogleDrive ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Download className="w-3.5 h-3.5" />
+                          )}
+                          <span>{isPullingGoogleDrive ? 'Pulling...' : 'Pull from Google Drive'}</span>
+                        </button>
+                      )}
                       <button
                         type="button"
-                        disabled={workspaceLocked || busy}
+                        disabled={workspaceLocked || busy || isPullingGoogleDrive}
                         data-testid={`disconnect-${provider.id}-btn`}
                         onClick={() => void handleStorageAction(provider.id, 'disconnect')}
                         className="h-9 px-3 text-xs font-medium text-red-700 dark:text-red-300 bg-white dark:bg-[#0F1623] border border-red-200 dark:border-red-800/70 hover:bg-red-50 dark:hover:bg-red-950/40 disabled:opacity-50 rounded-lg whitespace-nowrap shrink-0 cursor-pointer"
@@ -1469,6 +1558,24 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         Disconnect
                       </button>
                     </>
+                  ) : !allowStorageManagement && provider.id === 'google-drive' && isActive ? (
+                    <button
+                      type="button"
+                      disabled={workspaceLocked || isPullingGoogleDrive}
+                      data-testid="pull-google-drive-btn"
+                      onClick={() => {
+                        setDrivePullError(null);
+                        setDrivePullConfirmOpen(true);
+                      }}
+                      className="h-9 px-3 text-xs font-medium text-slate-800 dark:text-slate-100 bg-white dark:bg-[#161F30] border border-slate-300 dark:border-[#334155] hover:bg-slate-100 dark:hover:bg-[#1E293B] disabled:opacity-50 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      {isPullingGoogleDrive ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Download className="w-3.5 h-3.5" />
+                      )}
+                      <span>{isPullingGoogleDrive ? 'Pulling...' : 'Pull from Google Drive'}</span>
+                    </button>
                   ) : anotherActive ? (
                     <button
                       type="button"
@@ -1495,7 +1602,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     </button>
                   )}
 
-                  {provider.id === 'local-folder' && !workspaceLocked && (
+                  {allowStorageManagement && provider.id === 'local-folder' && !workspaceLocked && (
                     <button
                       type="button"
                       onClick={handleExportFullBackup}
@@ -1510,6 +1617,245 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           );
         })}
       </div>
+
+      {effectiveActiveByosProvider === 'google-drive' && (drivePullError || drivePullResult) && (
+        <div
+          data-testid="drive-pull-result-panel"
+          className="border border-slate-200 dark:border-[#1E293B] rounded-xl bg-white dark:bg-[#0F1623] p-4 space-y-3 text-xs"
+        >
+          {drivePullError && (
+            <div
+              role="alert"
+              className="p-3 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800/70 rounded-lg text-red-800 dark:text-red-200 flex flex-wrap items-center justify-between gap-2"
+            >
+              <span>{drivePullError}</span>
+              <button
+                type="button"
+                disabled={isPullingGoogleDrive}
+                onClick={() => void handleExecuteDrivePull('apply')}
+                className="h-7 px-2.5 bg-red-700 hover:bg-red-800 text-white font-medium rounded-md cursor-pointer disabled:opacity-50"
+              >
+                Retry Pull
+              </button>
+            </div>
+          )}
+
+          {drivePullResult && (() => {
+            const missingFiles = drivePullResult.missingFiles ?? [];
+            const checksumFailures = drivePullResult.checksumFailures ?? [];
+            const folderIdentityErrors = drivePullResult.folderIdentityErrors ?? [];
+            const scheduledForStage2 = drivePullResult.stage1ScheduledForStage2Count ?? 0;
+            const hasIssues =
+              drivePullResult.errors.length > 0 ||
+              missingFiles.length > 0 ||
+              checksumFailures.length > 0 ||
+              folderIdentityErrors.length > 0 ||
+              Boolean(
+                drivePullResult.verifiedArchiveExists &&
+                  !drivePullResult.stage1FallbackUsed &&
+                  drivePullIncludeStage1
+              );
+            const showUpToDate = drivePullResult.upToDate && !hasIssues;
+
+            return (
+              <div className="space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-semibold text-slate-900 dark:text-slate-100">
+                      {drivePullResult.applyMode === 'preview'
+                        ? 'Google Drive Pull Preview'
+                        : hasIssues
+                          ? 'Google Drive Pull Completed With Issues'
+                          : showUpToDate
+                            ? 'Google Drive & PostgreSQL Already Up To Date'
+                            : 'Google Drive Pull Summary'}
+                    </span>
+                    <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-[#161F30] text-slate-700 dark:text-slate-300 font-medium">
+                      Scope: {drivePullResult.scope === 'workspace' ? 'Workspace-wide (Admin)' : 'Own Folder + Shared'}
+                    </span>
+                    {drivePullResult.stage1FallbackUsed && (
+                      <span className="px-2 py-0.5 rounded bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800/70 font-medium">
+                        Stage 1 Archive Checked
+                      </span>
+                    )}
+                    {drivePullResult.stage1CollectionFallbackUsed && (
+                      <span className="px-2 py-0.5 rounded bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800/70 font-medium">
+                        Collection Fallback Used
+                      </span>
+                    )}
+                  </div>
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Checked {new Date(drivePullResult.checkedAt).toLocaleString()}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
+                  <div className="p-2 rounded-lg bg-[#F8FAFC] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B]">
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">Restored</p>
+                    <p className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+                      {drivePullResult.restoredCount}
+                    </p>
+                  </div>
+                  <div className="p-2 rounded-lg bg-[#F8FAFC] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B]">
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">Already Existing</p>
+                    <p className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+                      {drivePullResult.skippedIdenticalCount}
+                    </p>
+                  </div>
+                  <div className="p-2 rounded-lg bg-[#F8FAFC] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B]">
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">Skipped Newer (PG)</p>
+                    <p className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+                      {drivePullResult.preservedPostgresCount}
+                    </p>
+                  </div>
+                  <div className="p-2 rounded-lg bg-[#F8FAFC] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B]">
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">Conflicts</p>
+                    <p className="font-mono font-semibold text-amber-700 dark:text-amber-300">
+                      {drivePullResult.conflictCount}
+                    </p>
+                  </div>
+                  <div className="p-2 rounded-lg bg-[#F8FAFC] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B]">
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">Tombstones Kept</p>
+                    <p className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+                      {drivePullResult.tombstonesPreservedCount}
+                    </p>
+                  </div>
+                  {scheduledForStage2 > 0 && (
+                    <div className="p-2 rounded-lg bg-blue-50/70 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800/70">
+                      <p className="text-[11px] text-blue-700 dark:text-blue-300">Queued for Stage 2</p>
+                      <p className="font-mono font-semibold text-blue-900 dark:text-blue-100">
+                        {scheduledForStage2}
+                      </p>
+                    </div>
+                  )}
+                </div>
+
+                {drivePullResult.collections.length > 0 && (
+                  <div className="border border-slate-200 dark:border-[#1E293B] rounded-lg divide-y divide-slate-200 dark:divide-[#1E293B] max-h-52 overflow-y-auto">
+                    {drivePullResult.collections.map((col, idx) => (
+                      <div
+                        key={`${col.ownerUid}-${col.collection}-${idx}`}
+                        className="px-3 py-2 flex flex-wrap items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0">
+                          <span className="font-medium text-slate-800 dark:text-slate-200 capitalize">
+                            {col.collection}
+                          </span>
+                          <span className="ml-2 text-[11px] text-slate-500 dark:text-slate-400">
+                            {col.source === 'stage2_parquet_jsonl'
+                              ? 'Parquet + Journal'
+                              : col.source === 'stage2_shared'
+                                ? 'WorkspaceShared'
+                                : col.source === 'stage1_archive_collections'
+                                  ? 'Stage 1 Collections (Verified Fallback)'
+                                  : 'Stage 1 Archive'}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-slate-600 dark:text-slate-300">
+                          {col.error ? (
+                            <span className="text-red-600 dark:text-red-400 font-medium">{col.error}</span>
+                          ) : (
+                            <span>
+                              Checked {col.checkedCount} · Restored {col.restoredCount} · Existing {col.skippedIdenticalCount}
+                              {col.conflictCount > 0 ? ` · Conflicts ${col.conflictCount}` : ''}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {drivePullResult.conflictCount > 0 && (
+                  <div
+                    role="status"
+                    className="p-2.5 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 rounded-lg text-amber-900 dark:text-amber-200"
+                  >
+                    {drivePullResult.conflictCount} record(s) differed between Google Drive and PostgreSQL. Existing PostgreSQL records were preserved and conflicts are queued in the Sync Conflicts drawer for review.
+                  </div>
+                )}
+
+                {folderIdentityErrors.length > 0 && (
+                  <div
+                    role="alert"
+                    data-testid="drive-pull-folder-identity-errors"
+                    className="p-2.5 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800/70 rounded-lg text-red-900 dark:text-red-200 space-y-1"
+                  >
+                    <p className="font-semibold">Folder Identity Failures ({folderIdentityErrors.length})</p>
+                    <ul className="list-disc pl-4 space-y-0.5 text-[11px] break-words">
+                      {folderIdentityErrors.map((msg, i) => (
+                        <li key={i}>{msg}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {missingFiles.length > 0 && (
+                  <div
+                    role="alert"
+                    data-testid="drive-pull-missing-files"
+                    className="p-2.5 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800/70 rounded-lg text-red-900 dark:text-red-200 space-y-1"
+                  >
+                    <p className="font-semibold">Missing Archive Files ({missingFiles.length})</p>
+                    <ul className="list-disc pl-4 space-y-0.5 font-mono text-[11px] break-all">
+                      {missingFiles.map((file, i) => (
+                        <li key={i}>{file}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {checksumFailures.length > 0 && (
+                  <div
+                    role="alert"
+                    data-testid="drive-pull-checksum-failures"
+                    className="p-2.5 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800/70 rounded-lg text-red-900 dark:text-red-200 space-y-1"
+                  >
+                    <p className="font-semibold">Checksum Failures ({checksumFailures.length})</p>
+                    <ul className="list-disc pl-4 space-y-0.5 text-[11px] break-words">
+                      {checksumFailures.map((cf, i) => (
+                        <li key={i}>
+                          <span className="font-mono font-medium">{cf.path}</span>: {cf.reason}
+                          {cf.expected ? ` (expected ${cf.expected.slice(0, 12)}…, got ${(cf.actual ?? 'none').slice(0, 12)}…)` : ''}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {drivePullResult.errors.length > 0 && (
+                  <div
+                    role="alert"
+                    data-testid="drive-pull-recovery-errors"
+                    className="p-2.5 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-800/70 rounded-lg text-red-900 dark:text-red-200 space-y-2"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-semibold">
+                        Recovery Errors ({drivePullResult.errors.length})
+                      </span>
+                      <button
+                        type="button"
+                        disabled={isPullingGoogleDrive}
+                        onClick={() => void handleExecuteDrivePull('apply')}
+                        className="h-7 px-3 bg-red-700 hover:bg-red-800 text-white rounded-md font-medium cursor-pointer disabled:opacity-50"
+                      >
+                        Retry Pull
+                      </button>
+                    </div>
+                    <ul className="list-disc pl-4 space-y-0.5 text-[11px] break-words">
+                      {drivePullResult.errors.map((errItem, i) => (
+                        <li key={i}>
+                          <span className="font-mono font-medium">{errItem.collection}</span>: {errItem.error}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+        </div>
+      )}
     </div>
   );
 
@@ -4377,6 +4723,106 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 : byosSwitchDialog.mode === 'switch' && byosSwitchDialog.targetProvider
                   ? `Disconnect ${getByosProviderLabel(byosSwitchDialog.activeProvider)} & Connect ${getByosProviderLabel(byosSwitchDialog.targetProvider)}`
                   : `Disconnect ${getByosProviderLabel(byosSwitchDialog.activeProvider)}`}
+            </button>
+          </div>
+        </AccessibleDialog>
+      )}
+
+      {drivePullConfirmOpen && (
+        <AccessibleDialog
+          isOpen={drivePullConfirmOpen}
+          onClose={() => {
+            if (!isPullingGoogleDrive) setDrivePullConfirmOpen(false);
+          }}
+          title="Pull CRM Data from Google Drive"
+          maxWidthClassName="max-w-lg"
+          testId="drive-pull-confirm-dialog"
+        >
+          <div className="shrink-0 px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+              <Download className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+              <span>Pull CRM Data from Google Drive</span>
+            </h3>
+          </div>
+          <div className="p-5 space-y-4 text-xs text-slate-700 dark:text-slate-300 overflow-y-auto">
+            <div className="p-3 rounded-lg bg-[#F8FAFC] dark:bg-[#161F30] border border-slate-200 dark:border-[#1E293B] space-y-1.5">
+              <p className="font-semibold text-slate-900 dark:text-slate-100">
+                Non-destructive recovery into PostgreSQL
+              </p>
+              <p className="leading-relaxed">
+                <strong>Sync Now</strong> pushes changes from PostgreSQL to Google Drive.{' '}
+                <strong>Pull from Google Drive</strong> checks your verified Google Drive Parquet snapshots, JSONL journals, and historical archives to restore missing records into PostgreSQL.
+              </p>
+              <ul className="list-disc pl-4 space-y-1 text-slate-600 dark:text-slate-400 pt-1">
+                <li>Missing records found in Google Drive are restored with original IDs and ownership.</li>
+                <li>Identical records are skipped; newer PostgreSQL edits and deleted tombstones are preserved.</li>
+                <li>Diverging updates are flagged as Sync Conflicts instead of overwriting PostgreSQL.</li>
+              </ul>
+            </div>
+
+            <div className="p-3 rounded-lg border border-slate-200 dark:border-[#1E293B] bg-white dark:bg-[#0F1623]">
+              <p className="font-semibold text-slate-900 dark:text-slate-100">
+                Authorized Pull Scope
+              </p>
+              <p className="mt-1 text-slate-600 dark:text-slate-400">
+                {allowStorageManagement
+                  ? 'Company Admin: Pulls workspace member CRM folders and WorkspaceShared collections using canonical Firestore and PostgreSQL folder IDs.'
+                  : 'Company Staff: Strictly scoped to your own member Google Drive folder and permitted WorkspaceShared data.'}
+              </p>
+            </div>
+
+            {allowStorageManagement && (
+              <label className="flex items-start gap-2.5 p-3 border border-slate-200 dark:border-[#1E293B] rounded-lg bg-slate-50/70 dark:bg-[#161F30] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={drivePullIncludeStage1}
+                  disabled={isPullingGoogleDrive}
+                  onChange={(e) => setDrivePullIncludeStage1(e.target.checked)}
+                  className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                />
+                <span className="leading-relaxed">
+                  Include verified Stage 1 Google Drive archives (for recovering legacy records created before Stage 2 Parquet sync).
+                </span>
+              </label>
+            )}
+
+            {drivePullError && (
+              <div
+                role="alert"
+                className="p-2.5 bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-800 rounded-lg text-red-700 dark:text-red-300"
+              >
+                {drivePullError}
+              </div>
+            )}
+          </div>
+
+          <div className="shrink-0 px-5 py-3 bg-slate-50 dark:bg-slate-950/60 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-end gap-2">
+            <button
+              type="button"
+              disabled={isPullingGoogleDrive}
+              onClick={() => setDrivePullConfirmOpen(false)}
+              className="h-8 px-3 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white border border-slate-200 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-900 cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={isPullingGoogleDrive}
+              data-testid="drive-pull-preview-btn"
+              onClick={() => void handleExecuteDrivePull('preview')}
+              className="h-8 px-3 text-xs font-medium text-slate-800 dark:text-slate-100 border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 rounded-lg cursor-pointer"
+            >
+              {isPullingGoogleDrive ? 'Checking...' : 'Preview Differences'}
+            </button>
+            <button
+              type="button"
+              disabled={isPullingGoogleDrive}
+              data-testid="drive-pull-confirm-btn"
+              onClick={() => void handleExecuteDrivePull('apply')}
+              className="h-8 px-3.5 text-xs font-semibold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-40 rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              {isPullingGoogleDrive && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+              <span>{isPullingGoogleDrive ? 'Pulling...' : 'Pull from Google Drive'}</span>
             </button>
           </div>
         </AccessibleDialog>
